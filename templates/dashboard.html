@@ -1,46 +1,85 @@
 {% extends "base.html" %}
 
-{% block title %}EV Flow | Predictor Cockpit{% endblock %}
+{% block title %}EV Flow | Modern EV Predictor Cockpit{% endblock %}
 
 {% block content %}
 <div class="page-header split-head">
   <div>
-    <span class="eyebrow">Real-Time Telemetry &amp; Stacking ML Inference</span>
+    <span class="eyebrow">2026 EV Telemetry · 400V/800V · OSRM Routing · Stacking ML</span>
     <h2>EV Range Predictor Cockpit</h2>
   </div>
   <div class="header-pills">
     <span class="pill" id="modelBadge">Model: Stacking Ensemble</span>
-    <span class="pill accent" id="calBadge">Driver Calibration: 1.000x</span>
+    <span class="pill accent" id="calBadge">Driver Cal: 1.000x</span>
   </div>
 </div>
 
 <main class="dashboard-shell">
   <aside class="card controls-card">
-    <h2>1 · Vehicle &amp; Battery</h2>
-    <label>Vehicle
+    <div class="split-head" style="margin-bottom:8px">
+      <h2 style="margin:0">1 · Modern EV &amp; Pack</h2>
+      <label class="inline-chk"><input type="checkbox" id="customEvToggle"> Custom EV</label>
+    </div>
+
+    <label>Vehicle Preset
       <select id="vehicle"></select>
     </label>
     <div class="spec-strip" id="vehSpecs"></div>
 
-    <label>State of Charge (SOC): <b id="socV">45</b>%
-      <input type="range" id="soc" min="5" max="100" value="45">
+    <div id="customEvPanel" class="custom-ev-box" style="display:none">
+      <label>EV Name<input type="text" id="cName" value="Custom Modern EV"></label>
+      <div class="row2">
+        <label>Battery (kWh)<input type="number" id="cCap" value="65" min="15" max="150" step="0.5"></label>
+        <label>Rated Wh/km<input type="number" id="cWh" value="150" min="95" max="280"></label>
+      </div>
+      <div class="row2">
+        <label>Max DC (kW)<input type="number" id="cDc" value="150" min="15" max="350"></label>
+        <label>Architecture
+          <select id="cArch">
+            <option value="400">400V</option>
+            <option value="800">800V</option>
+          </select>
+        </label>
+      </div>
+      <div class="row2 chk">
+        <label><input type="checkbox" id="cLfp" checked> LFP</label>
+        <label><input type="checkbox" id="cHp" checked> Heat Pump</label>
+      </div>
+    </div>
+
+    <label>Current Charge (SOC): <b id="socV">55</b>% <span id="effSocNote" class="muted"></span>
+      <input type="range" id="soc" min="5" max="100" value="55">
     </label>
-    <label>Battery Health (SOH): <b id="sohV">95</b>%
-      <input type="range" id="soh" min="75" max="100" value="95">
+    <label>Battery Health (SOH): <b id="sohV">96</b>%
+      <input type="range" id="soh" min="75" max="100" value="96">
     </label>
     <label>Target Charge Limit: <b id="target_socV">80</b>%
       <input type="range" id="target_soc" min="50" max="100" step="5" value="80">
     </label>
 
-    <h2 style="margin-top:16px">2 · Kinematics &amp; Environment</h2>
-    <label>Avg. Cruise Speed: <b id="speedV">55</b> km/h
-      <input type="range" id="speed" min="15" max="120" value="55">
+    <h2 style="margin-top:16px">2 · Modern EV Systems</h2>
+    <div class="row2 chk">
+      <label><input type="checkbox" id="preconditioning"> Precondition</label>
+      <label><input type="checkbox" id="sentry_mode"> Sentry Mode</label>
+    </div>
+    <div class="row2">
+      <label>V2L / Aux Load: <b id="v2l_kwV">0</b> kW
+        <input type="range" id="v2l_kw" min="0" max="3.6" step="0.3" value="0">
+      </label>
+      <label>Parked Standby: <b id="parked_hoursV">0</b> hr
+        <input type="range" id="parked_hours" min="0" max="24" step="1" value="0">
+      </label>
+    </div>
+
+    <h2 style="margin-top:16px">3 · Kinematics &amp; Weather</h2>
+    <label>Avg. Cruise Speed: <b id="speedV">60</b> km/h
+      <input type="range" id="speed" min="15" max="125" value="60">
     </label>
     <label>Traffic Congestion: <b id="trafficV">35</b>%
       <input type="range" id="traffic" min="0" max="100" value="35">
     </label>
-    <label>Ambient Temperature: <b id="tempV">32</b> °C
-      <input type="range" id="temp" min="-2" max="46" value="32">
+    <label>Ambient Temperature: <b id="tempV">31</b> °C
+      <input type="range" id="temp" min="-2" max="46" value="31">
     </label>
     <label>Headwind / Tailwind: <b id="wind_kmhV">5</b> km/h
       <input type="range" id="wind_kmh" min="-35" max="40" value="5">
@@ -81,26 +120,40 @@
           <option value="3">3 · One-Pedal</option>
         </select>
       </label>
+      <label>Arrival Reserve
+        <select id="reserve_pct">
+          <option value="5">5% (Tight)</option>
+          <option value="10" selected>10% (Standard)</option>
+          <option value="15">15% (Safe)</option>
+          <option value="20">20% (Winter)</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row2">
       <label>Trip Distance (km)
         <input type="number" id="trip_km" placeholder="e.g. 160" min="0">
+      </label>
+      <label class="inline-chk" style="margin-top:26px">
+        <input type="checkbox" id="round_trip"> Round-trip
       </label>
     </div>
 
     <div class="row2 chk">
-      <label><input type="checkbox" id="ac" checked> AC / Heater ON</label>
+      <label><input type="checkbox" id="ac" checked> AC / Heat Pump</label>
       <label><input type="checkbox" id="rain"> Rain / Wet</label>
     </div>
 
-    <h2 style="margin-top:16px">3 · Origin &amp; Corridor</h2>
+    <h2 style="margin-top:16px">4 · Origin &amp; Corridor</h2>
     <label>Start Location
       <select id="preset"></select>
     </label>
-    <label>Corridor Destination (Multi-Stop Planner)
+    <label>Corridor Destination (OSRM Planner)
       <select id="destPreset"></select>
     </label>
     <div class="row2">
       <button class="ghost" type="button" id="btnGps">My GPS</button>
-      <button class="ghost" type="button" id="btnWeather">Live Weather</button>
+      <button class="ghost" type="button" id="btnWeather">Live Weather + Grade</button>
     </div>
     <small id="locInfo" class="muted"></small>
   </aside>
@@ -126,10 +179,10 @@
           </svg>
           <div class="confidence-strip">
             <div><small>Conservative (P10)</small><strong id="p10Km">-- km</strong></div>
-            <div><small>Safe (10% res.)</small><strong id="safeKm">-- km</strong></div>
+            <div><small>Safe Reserve</small><strong id="safeKm">-- km</strong></div>
             <div><small>Optimistic (P90)</small><strong id="p90Km">-- km</strong></div>
           </div>
-          <p class="muted small" style="margin-top:10px">Net Consumption: <b id="whkm">--</b> Wh/km</p>
+          <div class="econ-strip" id="econStrip"></div>
         </div>
 
         <div class="card">
@@ -139,6 +192,7 @@
           <p class="muted small" id="cmpNote"></p>
           <div id="tripBox"></div>
           <div id="routePlanBox"></div>
+          <div id="healthBox"></div>
         </div>
       </div>
 
@@ -172,7 +226,7 @@
         <div class="split-head">
           <div>
             <h3 id="bkTitle">Recommended Charging Hubs</h3>
-            <p class="muted" id="bkSub">Pick a station below or from the Live Map to view 12-hour ML demand forecasts and CC-CV charge curves.</p>
+            <p class="muted" id="bkSub">Pick a station below or from the Live Map to view 12-hour ML demand forecasts, 800V matching, and 10–80% vs 100% CC-CV windows.</p>
           </div>
           <a class="button small primary" href="/stations" style="width:auto">Open Interactive Map</a>
         </div>
@@ -190,6 +244,7 @@
           <div class="card">
             <h3>Non-Linear CC-CV Charging Taper Curve</h3>
             <canvas id="chargeCurveChart" width="460" height="190"></canvas>
+            <p class="muted small" id="windowOptNote"></p>
           </div>
         </div>
 
@@ -200,7 +255,7 @@
             <label>Vehicle Plate<input type="text" id="bkPlate" placeholder="TS09 EV 2026"></label>
           </div>
           <div class="slots" id="slotGrid"></div>
-          <div class="summary" id="bkSummary">Select a feasible time slot above to see the exact CC-CV charging estimate.</div>
+          <div class="summary" id="bkSummary">Select a feasible time slot above to calculate your exact CC-CV charging session.</div>
           <button class="primary" id="btnConfirm" disabled>Confirm Booking &amp; Generate QR Pass</button>
           <div id="bkResult"></div>
         </div>
@@ -213,7 +268,7 @@
         <div class="card">
           <h3>Online Driver Calibration Feedback</h3>
           <p class="muted small">
-            Log an actual completed trip's energy consumption. EV Flow computes an Exponentially Weighted Moving Average (EWMA) multiplier to personalize predictions for your driving style and vehicle degradation.
+            Log an actual completed trip's energy consumption. EV Flow computes an Exponentially Weighted Moving Average (EWMA) multiplier to personalize predictions for your driving style and battery wear.
           </p>
           <div class="row2">
             <label>Predicted Wh/km<input type="number" id="calPredWh" min="60" max="400" step="1"></label>

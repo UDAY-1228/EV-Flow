@@ -1,5 +1,5 @@
-// EV Flow Cockpit JS — Stacking ML Inference, Physics Decomposition,
-// Eco-Coach, Multi-Stop Routing, Demand Forecasting, Calibration & QR Booking
+// EV Flow Modern EV Cockpit JS — 2026 Fleet, Custom EV, Preconditioning,
+// V2L/Sentry, Economics, Battery Longevity, OSRM Routing & QR Passes
 
 const $ = id => document.getElementById(id);
 const STORAGE_KEY = "evflow_state_v2";
@@ -28,21 +28,38 @@ async function api(url, body, method) {
 }
 
 const SLIDER_IDS = [
-  "soc", "soh", "target_soc", "speed", "traffic", "temp",
-  "wind_kmh", "grade_pct", "load", "tire_psi_delta",
+  "soc", "soh", "target_soc", "v2l_kw", "parked_hours",
+  "speed", "traffic", "temp", "wind_kmh", "grade_pct", "load", "tire_psi_delta",
 ];
+
+function customEvPayload() {
+  if (!$("customEvToggle")?.checked) return null;
+  return {
+    name: $("cName").value,
+    capacity_kwh: +$("cCap").value || 65,
+    base_wh_km: +$("cWh").value || 150,
+    max_dc_kw: +$("cDc").value || 150,
+    architecture_v: +$("cArch").value || 400,
+    is_lfp: $("cLfp").checked,
+    heat_pump: $("cHp").checked,
+  };
+}
 
 function saveState() {
   try {
-    const state = { ...params(), preset: $("preset").value, destPreset: $("destPreset").value };
+    const state = {
+      ...params(),
+      preset: $("preset").value,
+      destPreset: $("destPreset").value,
+      customEvToggle: $("customEvToggle").checked,
+    };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (_) {}
 }
 
 function loadSavedState() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
   } catch (_) {
     return null;
   }
@@ -56,6 +73,10 @@ function params() {
     soc: +$("soc").value,
     soh: +$("soh").value,
     target_soc: +$("target_soc").value,
+    preconditioning: $("preconditioning").checked,
+    sentry_mode: $("sentry_mode").checked,
+    v2l_kw: +$("v2l_kw").value,
+    parked_hours: +$("parked_hours").value,
     speed: +$("speed").value,
     traffic: +$("traffic").value,
     temp: +$("temp").value,
@@ -66,12 +87,16 @@ function params() {
     road: $("road").value,
     style: $("style").value,
     regen_level: +$("regen_level").value,
+    reserve_pct: +$("reserve_pct").value,
+    round_trip: $("round_trip").checked,
     ac: $("ac").checked,
     rain: $("rain").checked,
     trip_km: +$("trip_km").value || 0,
     lat: S.loc[0],
     lng: S.loc[1],
   };
+  const custom = customEvPayload();
+  if (custom) p.custom_ev = custom;
   if (destCoords) {
     p.dest_lat = destCoords[0];
     p.dest_lng = destCoords[1];
@@ -95,7 +120,7 @@ function showTab(t) {
 async function init() {
   S.cfg = await api("/api/config");
   $("vehicle").innerHTML = Object.entries(S.cfg.vehicles)
-    .map(([k, v]) => `<option value="${k}">${v.name} (${v.capacity_kwh} kWh · ${v.chemistry})</option>`)
+    .map(([k, v]) => `<option value="${k}">${v.name} (${v.capacity_kwh} kWh · ${v.architecture_v}V)</option>`)
     .join("");
   $("preset").innerHTML = Object.keys(S.cfg.locations)
     .map(k => `<option value="${k}">${k}</option>`)
@@ -115,11 +140,28 @@ async function init() {
     if (saved.road) $("road").value = saved.road;
     if (saved.style) $("style").value = saved.style;
     if (saved.regen_level !== undefined) $("regen_level").value = saved.regen_level;
+    if (saved.reserve_pct !== undefined) $("reserve_pct").value = saved.reserve_pct;
+    if (saved.round_trip !== undefined) $("round_trip").checked = saved.round_trip;
+    if (saved.preconditioning !== undefined) $("preconditioning").checked = saved.preconditioning;
+    if (saved.sentry_mode !== undefined) $("sentry_mode").checked = saved.sentry_mode;
     if (saved.ac !== undefined) $("ac").checked = saved.ac;
     if (saved.rain !== undefined) $("rain").checked = saved.rain;
     if (saved.trip_km) $("trip_km").value = saved.trip_km;
     if (saved.destPreset && S.cfg.destinations[saved.destPreset] !== undefined) {
       $("destPreset").value = saved.destPreset;
+    }
+    if (saved.customEvToggle) {
+      $("customEvToggle").checked = true;
+      $("customEvPanel").style.display = "block";
+    }
+    if (saved.custom_ev) {
+      $("cName").value = saved.custom_ev.name || "Custom Modern EV";
+      $("cCap").value = saved.custom_ev.capacity_kwh || 65;
+      $("cWh").value = saved.custom_ev.base_wh_km || 150;
+      $("cDc").value = saved.custom_ev.max_dc_kw || 150;
+      $("cArch").value = saved.custom_ev.architecture_v || 400;
+      $("cLfp").checked = !!saved.custom_ev.is_lfp;
+      $("cHp").checked = !!saved.custom_ev.heat_pump;
     }
   }
 
@@ -138,13 +180,24 @@ async function init() {
     };
   });
 
+  $("customEvToggle").onchange = () => {
+    $("customEvPanel").style.display = $("customEvToggle").checked ? "block" : "none";
+    updateVehicleSpecs();
+    schedule();
+  };
+  ["cName", "cCap", "cWh", "cDc", "cArch", "cLfp", "cHp"].forEach(id => {
+    $(id).oninput = () => { updateVehicleSpecs(); schedule(); };
+    $(id).onchange = () => { updateVehicleSpecs(); schedule(); };
+  });
+
   $("preset").onchange = () => {
     S.loc = S.cfg.locations[$("preset").value];
     refresh();
   };
-  ["vehicle", "road", "style", "regen_level", "ac", "rain", "trip_km", "destPreset"].forEach(id => {
-    $(id).onchange = schedule;
-  });
+  [
+    "vehicle", "road", "style", "regen_level", "reserve_pct", "round_trip",
+    "preconditioning", "sentry_mode", "ac", "rain", "trip_km", "destPreset",
+  ].forEach(id => { $(id).onchange = schedule; });
   $("trip_km").oninput = schedule;
   $("btnGps").onclick = useGps;
   $("btnWeather").onclick = liveWeather;
@@ -160,13 +213,24 @@ async function init() {
 }
 
 function updateVehicleSpecs() {
-  const v = S.cfg?.vehicles?.[$("vehicle").value];
+  const custom = customEvPayload();
+  const v = custom
+    ? {
+        segment: "Custom",
+        max_dc_kw: custom.max_dc_kw,
+        architecture_v: custom.architecture_v,
+        chemistry: custom.is_lfp ? "LFP" : "NMC",
+        heat_pump: custom.heat_pump,
+        v2l_max_kw: 3.3,
+      }
+    : S.cfg?.vehicles?.[$("vehicle").value];
   if (!v) return;
   $("vehSpecs").innerHTML = `
-    <span>${v.segment}</span>
+    <span>${v.architecture_v}V</span>
+    <span>${v.chemistry}</span>
     <span>Max DC ${v.max_dc_kw} kW</span>
-    <span>CdA ${v.cd_a}</span>
-    <span>${v.heat_pump ? "Heat Pump" : "PTC Heater"}</span>
+    <span>${v.heat_pump ? "Heat Pump" : "PTC"}</span>
+    ${v.v2l_max_kw > 0 ? `<span>V2L ${v.v2l_max_kw} kW</span>` : ""}
   `;
 }
 
@@ -197,14 +261,24 @@ function renderRange(d) {
     $("calPredWh").value = Math.round(d.consumption_wh_km);
   }
 
+  const rawSoc = +$("soc").value;
+  $("effSocNote").textContent = d.effective_soc < rawSoc - 0.1
+    ? `(depart ${d.effective_soc}% after standby)` : "";
+
   $("gNum").textContent = Math.round(d.range_km);
-  const maxKm = 550;
+  const maxKm = 620;
   $("gArc").style.strokeDashoffset = 502 * (1 - Math.min(d.range_km / maxKm, 1));
-  $("gArc").style.stroke = d.range_km < 60 ? "#ef4444" : d.range_km < 130 ? "#f59e0b" : "#10b981";
+  $("gArc").style.stroke = d.range_km < 60 ? "#ef4444" : d.range_km < 140 ? "#f59e0b" : "#10b981";
   $("p10Km").textContent = Math.round(d.range_p10_km) + " km";
   $("safeKm").textContent = Math.round(d.safe_range_km) + " km";
   $("p90Km").textContent = Math.round(d.range_p90_km) + " km";
-  $("whkm").textContent = d.consumption_wh_km;
+
+  const ec = d.economics;
+  $("econStrip").innerHTML = `
+    <span><b>${d.consumption_wh_km}</b> Wh/km (${d.efficiency_km_kwh} km/kWh)</span>
+    <span><b>₹${ec.cost_per_km_inr}/km</b> (saves ₹${ec.savings_per_100km_inr}/100km vs petrol)</span>
+    <span><b>${ec.co2_saved_kg_100km} kg</b> CO₂ avoided/100km</span>
+  `;
 
   const mx = Math.max(d.static_range_km, d.range_km, 1) * 1.05;
   $("barStatic").style.width = (d.static_range_km / mx) * 100 + "%";
@@ -219,10 +293,10 @@ function renderRange(d) {
 
   const t = d.trip;
   $("tripBox").innerHTML = !t ? "" : t.confident_reachable
-    ? `<div class="trip ok">Trip (${t.km} km) is confidently reachable even at conservative P10 bounds (+${t.margin_km} km margin).</div>`
+    ? `<div class="trip ok">${t.round_trip ? "Round-trip" : "Trip"} (${t.km} km) confidently reachable even at P10 bounds (+${t.margin_km} km).</div>`
     : t.reachable
-      ? `<div class="trip warn">Trip (${t.km} km) is reachable at P50 (+${t.margin_km} km), but tight at P10 worst-case. Consider a short top-up.</div>`
-      : `<div class="trip no">Short by ${Math.abs(t.margin_km)} km for ${t.km} km trip. Use a recommended charging stop below.</div>`;
+      ? `<div class="trip warn">${t.round_trip ? "Round-trip" : "Trip"} (${t.km} km) reachable at P50 (+${t.margin_km} km), tight at P10 worst-case.</div>`
+      : `<div class="trip no">Short by ${Math.abs(t.margin_km)} km for ${t.km} km ${t.round_trip ? "round-trip" : "trip"}. Use a charging stop below.</div>`;
 
   // Multi-Stop Route Plan
   const rp = d.route_plan;
@@ -233,11 +307,11 @@ function renderRange(d) {
   } else if (rp.feasible && rp.stops.length) {
     $("routePlanBox").innerHTML = `
       <div class="route-box">
-        <strong>Multi-Stop AI Route Plan</strong>
+        <strong>OSRM Multi-Stop AI Route Plan</strong>
         <p class="small muted">${rp.message}</p>
         ${rp.stops.map((st, idx) => `
           <div class="route-stop">
-            <span>Stop ${idx + 1}: <b>${st.name}</b> (${st.leg_km} km · arrive ${st.arrival_soc}% → ${st.charge_to_soc}%)</span>
+            <span>Stop ${idx + 1}: <b>${st.name}</b> (${st.leg_km} km · arr ${st.arrival_soc}% → ${st.charge_to_soc}%)</span>
             <button class="button small primary" style="width:auto" onclick="openBooking('${st.station_id}')">Book</button>
           </div>
         `).join("")}
@@ -246,6 +320,14 @@ function renderRange(d) {
     $("routePlanBox").innerHTML = `<div class="trip no">${rp.message}</div>`;
   }
 
+  // Battery Longevity Advisor
+  const bh = d.battery_health;
+  $("healthBox").innerHTML = bh ? `
+    <div class="health-box">
+      <strong>Battery Health (${bh.chemistry} · ${bh.architecture} · Rec. Daily Limit ${bh.daily_limit_rec}%)</strong>
+      <ul>${bh.tips.map(x => `<li>${x}</li>`).join("")}</ul>
+    </div>` : "";
+
   // Physics Energy Breakdown
   const pb = d.physics_breakdown;
   const components = [
@@ -253,7 +335,7 @@ function renderRange(d) {
     { label: "Rolling Resistance", val: pb.rolling_wh_km, cls: "c-teal" },
     { label: "Elevation Grade", val: pb.grade_wh_km, cls: pb.grade_wh_km >= 0 ? "c-amber" : "c-green" },
     { label: "Stop-Go Net", val: pb.traffic_net_wh_km, cls: "c-orange" },
-    { label: "HVAC + Aux", val: pb.hvac_aux_wh_km, cls: "c-purple" },
+    { label: "HVAC / V2L / Precond", val: pb.hvac_aux_wh_km, cls: "c-purple" },
     { label: "Thermal Battery", val: pb.thermal_loss_wh_km, cls: "c-red" },
     { label: "Regen Recovered", val: -pb.regen_recovered_wh_km, cls: "c-green" },
   ];
@@ -271,16 +353,14 @@ function renderRange(d) {
     <div class="eco-tip">
       <div>
         <strong>${tip.action}</strong>
-        <span class="badge ${tip.gain_km > 0 ? "success" : "muted"}">${tip.gain_km > 0 ? `+${tip.gain_km} km` : "Optimal"}</span>
+        <span class="badge ${tip.gain_km > 0 ? "success" : "muted"}">${tip.gain_km > 0 ? `+${tip.gain_km} km` : (tip.tag || "Optimal")}</span>
       </div>
-      ${tip.gain_km > 0 ? `<button class="ghost small-btn" type="button" onclick="applyEcoTip('${tip.action.replace(/'/g, "")}')">Apply</button>` : ""}
+      ${(tip.gain_km > 0 || tip.tag) ? `<button class="ghost small-btn" type="button" onclick="applyEcoTip('${tip.action.replace(/'/g, "")}')">Apply</button>` : ""}
     </div>
   `).join("");
 
-  // Speed-vs-Range Curve
   drawSpeedCurve(d.speed_curve, +$("speed").value);
 
-  // Counterfactual XAI Factor Impacts
   const mxI = Math.max(...d.impacts.map(i => i.km), 1);
   $("impacts").innerHTML = d.impacts.slice(0, 7).map(i => `
     <div class="imp">
@@ -294,14 +374,16 @@ function renderRange(d) {
 window.applyEcoTip = function (label) {
   if (label.includes("Eco")) $("style").value = "eco";
   if (label.includes("60 km/h")) { $("speed").value = 60; $("speedV").textContent = 60; }
-  else if (label.includes("Reduce speed")) {
+  else if (label.includes("Reduce cruise speed")) {
     const target = Math.max(45, +$("speed").value - 15);
     $("speed").value = target;
     $("speedV").textContent = target;
   }
   if (label.includes("Level 3")) $("regen_level").value = "3";
   if (label.includes("tires")) { $("tire_psi_delta").value = 0; $("tire_psi_deltaV").textContent = 0; }
+  if (label.includes("V2L")) { $("v2l_kw").value = 0; $("v2l_kwV").textContent = 0; }
   if (label.includes("HVAC")) $("ac").checked = false;
+  if (label.includes("Preconditioning")) $("preconditioning").checked = true;
   refresh();
 };
 
@@ -332,22 +414,16 @@ function drawSpeedCurve(curve, curSpeed) {
     }
   });
 
-  // Curve line
   g.strokeStyle = "#0ea5a4";
   g.lineWidth = 3;
   g.beginPath();
-  curve.forEach((pt, idx) => {
-    if (idx === 0) g.moveTo(X(pt.speed), Y(pt.range_km));
-    else g.lineTo(X(pt.speed), Y(pt.range_km));
-  });
+  curve.forEach((pt, idx) => (idx === 0 ? g.moveTo(X(pt.speed), Y(pt.range_km)) : g.lineTo(X(pt.speed), Y(pt.range_km))));
   g.stroke();
 
-  // Best speed dot
   const best = curve.reduce((a, b) => (b.range_km > a.range_km ? b : a), curve[0]);
   g.fillStyle = "#10b981";
   g.beginPath(); g.arc(X(best.speed), Y(best.range_km), 5, 0, Math.PI * 2); g.fill();
 
-  // Current speed marker
   const cx = X(Math.min(115, Math.max(25, curSpeed)));
   g.strokeStyle = "#ef4444";
   g.lineWidth = 1.5;
@@ -367,14 +443,17 @@ function renderQuickStations(d) {
   box.innerHTML = top.map(s => `
     <div class="st ${!s.reachable ? "out" : ""} ${s.recommended ? "rec" : ""}">
       <div>
-        <h4>${s.name} ${s.recommended ? '<span class="badge success">AI Pick</span>' : ""}
-          ${!s.reachable ? '<span class="badge muted">Out of range</span>' : ""}</h4>
+        <h4>${s.name}
+          ${s.recommended ? '<span class="badge success">AI Pick</span>' : ""}
+          ${s.is_800v_match ? '<span class="badge info">800V Fast</span>' : ""}
+          ${!s.reachable ? '<span class="badge muted">Out of range</span>' : ""}
+        </h4>
         <div class="meta">
           <span>${s.distance_km} km · ${s.eta_min} min</span>
           <span>Arrive ${Math.max(s.arrival_soc, 0).toFixed(0)}%</span>
           <span>${s.power_kw} kW</span>
-          <span>${s.free_now}/${s.chargers} free (${s.demand_level} demand)</span>
-          <span>Charge ${s.charge_min}m · ₹${s.cost}</span>
+          <span>${s.free_now}/${s.chargers} free (${s.demand_level})</span>
+          <span>${s.charge_min}m · ₹${s.cost}</span>
         </div>
       </div>
       <button class="prebook-button" type="button" ${s.reachable ? "" : "disabled"} onclick="openBooking('${s.id}')">Select</button>
@@ -401,10 +480,13 @@ window.openBooking = async function (id) {
   $("bookArea").style.display = "block";
   $("bkTitle").textContent = `${s.name} (${s.operator || s.type})`;
   $("bkSub").textContent =
-    `${s.distance_km} km · ETA ${s.eta_min} min · Arrive with ${Math.max(s.arrival_soc, 0).toFixed(1)}% SOC · ${s.power_kw} kW · ₹${s.price}/kWh`;
+    `${s.distance_km} km · ETA ${s.eta_min} min · Arrive ${Math.max(s.arrival_soc, 0).toFixed(1)}% SOC · ${s.power_kw} kW · ₹${s.price}/kWh`;
   $("bkResult").innerHTML = "";
   $("btnConfirm").disabled = true;
   $("bkSummary").textContent = "Select a feasible slot below to calculate your CC-CV charging session.";
+
+  $("windowOptNote").textContent =
+    `10–80% Sweet Spot: ${s.window_80_min} min to 80% vs ${s.window_100_min} min to 100% (stopping at 80% saves ${s.save_80_min} min of CV taper).`;
 
   drawDemandChart(res.slots);
   drawChargeCurveChart(s.charge_curve || []);
@@ -481,7 +563,7 @@ function drawChargeCurveChart(curve) {
   g.fillStyle = "#d97706";
   g.fillText(`Power kW (max ${Math.round(maxKw)} kW)`, pad + 65, 14);
   g.fillStyle = "#64748b";
-  g.fillText(`0m`, pad, H - 8);
+  g.fillText("0m", pad, H - 8);
   g.fillText(`${Math.round(maxMin)}m`, W - pad - 18, H - 8);
 }
 
@@ -494,9 +576,11 @@ async function confirmBooking() {
       driver: $("bkName").value,
       plate: $("bkPlate").value,
       vehicle: p.vehicle,
+      custom_ev: p.custom_ev,
       soh: p.soh,
       temp: p.temp,
       rain: p.rain,
+      preconditioning: p.preconditioning,
       arrival_soc: Math.max(S.station.arrival_soc, 0),
       target_soc: p.target_soc,
     });
@@ -517,7 +601,7 @@ async function confirmBooking() {
   }
 }
 
-// ---------- GPS & Live Weather ----------
+// ---------- GPS & Live Weather + Elevation Grade ----------
 function useGps() {
   if (!navigator.geolocation) return alert("GPS not supported in this browser.");
   navigator.geolocation.getCurrentPosition(
@@ -528,14 +612,24 @@ function useGps() {
 
 async function liveWeather() {
   try {
-    const w = await api(`/api/environment?lat=${S.loc[0]}&lng=${S.loc[1]}`);
+    const destCoords = S.cfg?.destinations?.[$("destPreset").value];
+    let url = `/api/environment?lat=${S.loc[0]}&lng=${S.loc[1]}`;
+    if (destCoords) url += `&dest_lat=${destCoords[0]}&dest_lng=${destCoords[1]}`;
+    const w = await api(url);
     $("temp").value = Math.round(Math.min(46, Math.max(-2, w.temp_c)));
     $("tempV").textContent = $("temp").value;
     $("wind_kmh").value = Math.round(Math.min(40, Math.max(-35, w.wind_kmh * 0.4)));
     $("wind_kmhV").textContent = $("wind_kmh").value;
     $("rain").checked = w.rain;
+    if (w.grade_pct !== undefined) {
+      $("grade_pct").value = w.grade_pct;
+      $("grade_pctV").textContent = w.grade_pct;
+    }
     refresh();
-    alert(`Live weather synced: ${w.temp_c} °C, wind ${w.wind_kmh} km/h, rain: ${w.rain ? "Yes" : "No"}`);
+    alert(
+      `Live weather synced: ${w.temp_c} °C, wind ${w.wind_kmh} km/h, rain: ${w.rain ? "Yes" : "No"}` +
+      (w.grade_pct !== undefined ? `, corridor grade: ${w.grade_pct}%` : "")
+    );
   } catch (e) {
     alert("Could not reach Open-Meteo live weather (offline mode active).");
   }
@@ -547,7 +641,7 @@ async function loadCalibration() {
   $("calBadge").textContent = `Driver Cal: ${res.factor}x (${res.trips} trips)`;
   const box = $("calLogs");
   if (!res.logs.length) {
-    box.innerHTML = `<p class="muted">No trips logged yet. Calibration is neutral (1.000x).</p>`;
+    box.innerHTML = "<p class='muted'>No trips logged yet. Calibration is neutral (1.000x).</p>";
     return;
   }
   box.innerHTML = `<table class="data-table"><thead><tr><th>Vehicle</th><th>Pred</th><th>Actual</th><th>Ratio</th><th>Dist</th></tr></thead><tbody>` +

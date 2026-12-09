@@ -1,6 +1,6 @@
 """
-app.py - EV Flow: Advanced ML EV Range Predictor, Multi-Stop Route Planner &
-Intelligent Charging Station Pre-booking Server.
+app.py - EV Flow: Modern EV Range Predictor, OSRM Multi-Stop Route Planner,
+800V/Preconditioning Analytics & Intelligent Charging Pre-booking Server.
 
 Run:  python3 app.py  ->  http://127.0.0.1:5000
 """
@@ -59,6 +59,7 @@ DESTINATION_PRESETS = {
     "Mumbai Highway (Sangareddy)": [17.6194, 78.0818],
     "Vijayawada Hwy (Choutuppal)": [17.2512, 78.8980],
     "Nizamabad Hwy (Medchal)": [17.6290, 78.4810],
+    "Jadcherla NH-44 Corridor": [16.7640, 78.1410],
 }
 
 
@@ -109,22 +110,20 @@ init_db()
 
 # ---- Online Driver Calibration ---------------------------------------------
 def get_driver_calibration(vehicle_key=None):
-    """Returns EWMA calibration multiplier (actual / predicted Wh/km) and log count."""
     with db() as con:
-        if vehicle_key:
-            rows = con.execute(
+        rows = (
+            con.execute(
                 "SELECT ratio FROM trip_logs WHERE vehicle=? ORDER BY id DESC LIMIT 12",
                 (vehicle_key,),
             ).fetchall()
-        else:
-            rows = []
+            if vehicle_key
+            else []
+        )
         if not rows:
-            rows = con.execute(
-                "SELECT ratio FROM trip_logs ORDER BY id DESC LIMIT 12"
-            ).fetchall()
+            rows = con.execute("SELECT ratio FROM trip_logs ORDER BY id DESC LIMIT 12").fetchall()
     if not rows:
         return 1.0, 0
-    ratios = [float(r["ratio"]) for r in rows][::-1]  # oldest -> newest
+    ratios = [float(r["ratio"]) for r in rows][::-1]
     ewma = ratios[0]
     for r in ratios[1:]:
         ewma = 0.65 * ewma + 0.35 * r
@@ -145,7 +144,7 @@ def _bundle_predict(X):
 
 
 def predict_range_full(p, apply_calibration=True):
-    """Returns comprehensive ML prediction, P10/P90 bounds, and physics breakdown."""
+    """Returns ML prediction, P10/P90 bounds, and modern EV physics decomposition."""
     row = core.params_to_row(p)
     X = core.build_features(row)
     wh_p50_arr, wh_low_arr, wh_high_arr = _bundle_predict(X)
@@ -160,17 +159,17 @@ def predict_range_full(p, apply_calibration=True):
     r = row.iloc[0]
     avail_wh = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0)
     range_p50 = avail_wh / wh_p50
-    range_p90 = avail_wh / wh_low     # optimistic (lower Wh/km)
-    range_p10 = avail_wh / wh_high    # conservative (higher Wh/km)
+    range_p90 = avail_wh / wh_low
+    range_p10 = avail_wh / wh_high
 
-    v = core.VEHICLES[r["vehicle"]]
+    _, v = core.resolve_vehicle(p)
     phys = core.physics_consumption_breakdown(
         r["soc"], r["soh"], r["capacity_kwh"], r["base_wh_km"],
         v["mass_kg"], v["cd_a"], v["crr"], v["drivetrain_eff"], v["regen_eff"],
-        v["heat_pump"], v["is_lfp"], r["avg_speed"], r["traffic"],
+        v["heat_pump"], v["is_lfp"], v["architecture_v"], r["avg_speed"], r["traffic"],
         r["temp_c"], r["rain"], r["wind_kmh"], r["grade_pct"], r["load_kg"],
         r["tire_psi_delta"], r["regen_level"], r["ac_on"], r["aux_kw"],
-        r["road"], r["style"],
+        r["preconditioning"], r["v2l_kw"], r["road"], r["style"],
     )
     breakdown = {
         "aero_wh_km": round(float(phys["aero_wh_km"]), 1),
@@ -192,12 +191,12 @@ def predict_range_full(p, apply_calibration=True):
         "calibration_factor": round(cal_factor, 3),
         "calibration_trips": cal_count,
         "physics_breakdown": breakdown,
+        "vehicle_spec": v,
         "row": r,
     }
 
 
 def factor_impacts(p, current_range):
-    """Counterfactual XAI: km lost/gained by each condition vs ideal baseline."""
     baselines = [
         ("Traffic", {"traffic": 0}),
         ("Temperature", {"temp": 23}),
@@ -207,6 +206,7 @@ def factor_impacts(p, current_range):
         ("Driving Style", {"style": "eco"}),
         ("Payload", {"load": 0}),
         ("Tire Pressure", {"tire_psi_delta": 0}),
+        ("V2L / Sentry Load", {"v2l_kw": 0, "sentry_mode": False, "parked_hours": 0}),
         ("Rain / Wet Road", {"rain": False}),
         ("Regen Braking", {"regen_level": 3}),
     ]
@@ -216,8 +216,7 @@ def factor_impacts(p, current_range):
         q.update(override)
         rows.append(core.params_to_row(q).iloc[0])
     batch_df = pd.DataFrame(rows)
-    X_batch = core.build_features(batch_df)
-    wh_batch, _, _ = _bundle_predict(X_batch)
+    wh_batch, _, _ = _bundle_predict(core.build_features(batch_df))
     cal_factor, _ = get_driver_calibration(rows[0]["vehicle"])
 
     out = []
@@ -226,51 +225,50 @@ def factor_impacts(p, current_range):
         wh = float(wh_batch[idx]) * cal_factor
         r2 = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0 / wh)
         delta = round(r2 - current_range, 1)
-        # Positive km_lost means current condition costs range vs ideal
         out.append({"factor": label, "km": round(max(0.0, delta), 1), "net_km": delta})
     return sorted(out, key=lambda d: d["km"], reverse=True)
 
 
 def eco_recommendations(p, current_range):
-    """Computes actionable AI Eco-Coach optimizations using the ML ensemble."""
     candidates = []
-    speed = float(p.get("speed", 50))
+    speed = float(p.get("speed", 55))
     if speed > 65:
         q = dict(p, speed=min(65, speed - 15))
-        candidates.append(("Reduce speed to " + str(int(q["speed"])) + " km/h", q))
+        candidates.append((f"Reduce cruise speed to {int(q['speed'])} km/h", q))
     if p.get("style", "normal") != "eco":
         candidates.append(("Switch driving style to Eco", dict(p, style="eco")))
     if int(p.get("regen_level", 2)) < 3:
         candidates.append(("Set regenerative braking to Max (Level 3)", dict(p, regen_level=3)))
     if float(p.get("tire_psi_delta", 0)) < -1.5:
         candidates.append(("Inflate tires to recommended PSI", dict(p, tire_psi_delta=0)))
+    if float(p.get("v2l_kw", 0)) > 0.2:
+        candidates.append(("Disable en-route V2L load", dict(p, v2l_kw=0)))
     if bool(p.get("ac", True)) and 18 <= float(p.get("temp", 30)) <= 27:
-        candidates.append(("Turn off HVAC (ambient temp is mild)", dict(p, ac=False)))
+        candidates.append(("Turn off HVAC (mild ambient temp)", dict(p, ac=False)))
     if speed > 65 and p.get("style", "normal") != "eco":
         candidates.append(("Combined Eco mode + 60 km/h cruise", dict(p, speed=60, style="eco", regen_level=3)))
 
-    if not candidates:
-        return [{"action": "Already running near peak efficiency!", "gain_km": 0.0}]
-
-    rows = [core.params_to_row(q).iloc[0] for _, q in candidates]
-    batch_df = pd.DataFrame(rows)
-    wh_batch, _, _ = _bundle_predict(core.build_features(batch_df))
-    cal_factor, _ = get_driver_calibration(rows[0]["vehicle"])
-
     tips = []
-    for idx, (label, _) in enumerate(candidates):
-        r = batch_df.iloc[idx]
-        wh = float(wh_batch[idx]) * cal_factor
-        new_range = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0 / wh)
-        gain = round(new_range - current_range, 1)
-        if gain > 0.8:
-            tips.append({"action": label, "gain_km": gain})
-    tips.sort(key=lambda x: -x["gain_km"])
-    return tips[:4] if tips else [{"action": "Conditions are already well optimized.", "gain_km": 0.0}]
+    if candidates:
+        rows = [core.params_to_row(q).iloc[0] for _, q in candidates]
+        batch_df = pd.DataFrame(rows)
+        wh_batch, _, _ = _bundle_predict(core.build_features(batch_df))
+        cal_factor, _ = get_driver_calibration(rows[0]["vehicle"])
+        for idx, (label, _) in enumerate(candidates):
+            r = batch_df.iloc[idx]
+            wh = float(wh_batch[idx]) * cal_factor
+            new_range = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0 / wh)
+            gain = round(new_range - current_range, 1)
+            if gain > 0.8:
+                tips.append({"action": label, "gain_km": gain})
+        tips.sort(key=lambda x: -x["gain_km"])
+
+    if float(p.get("temp", 30)) < 16 and not bool(p.get("preconditioning", False)):
+        tips.append({"action": "Enable Battery Preconditioning before DC Fast Charge", "gain_km": 0.0, "tag": "Faster DC"})
+    return tips[:4] if tips else [{"action": "Vehicle configuration is already well optimized.", "gain_km": 0.0}]
 
 
 def speed_efficiency_curve(p):
-    """Vectorized ML sweep from 25 to 115 km/h to visualize optimal speed."""
     speeds = [25, 35, 45, 55, 65, 75, 85, 95, 105, 115]
     rows = [core.params_to_row({**p, "speed": sp}).iloc[0] for sp in speeds]
     df_sp = pd.DataFrame(rows)
@@ -286,9 +284,8 @@ def speed_efficiency_curve(p):
     return curve
 
 
-# ---- ML Station Demand Forecaster & Slot Availability ----------------------
+# ---- ML Station Demand Forecaster & Dynamic Slot Engine --------------------
 def predict_station_occupancy(station, slot_dt, temp_c=30.0, rain=0):
-    """Uses the trained HistGradientBoosting demand forecaster to predict occupancy."""
     df_row = pd.DataFrame([{
         "hour": slot_dt.hour,
         "is_weekend": 1 if slot_dt.weekday() >= 5 else 0,
@@ -340,41 +337,68 @@ def slots_for(station, eta_min=0, hours=12, temp_c=30.0, rain=0):
     return out
 
 
-# ---- Multi-Stop EV Route Planner (Dijkstra over Charging Graph) ------------
+# ---- OSRM Live Road Routing + Multi-Stop Dijkstra Planner ------------------
+def fetch_osrm_route(waypoints):
+    """Queries OSRM for real road geometry & distance, falling back cleanly if offline."""
+    if len(waypoints) < 2:
+        return {"geometry": waypoints, "live_road": False}
+    coords_str = ";".join(f"{lng:.5f},{lat:.5f}" for lat, lng in waypoints)
+    url = f"https://router.project-osrm.org/route/v1/driving/{coords_str}?overview=full&geometries=geojson"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "EVFlow/2.0"})
+        with urllib.request.urlopen(req, timeout=2.8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        route = data["routes"][0]
+        geom = [[pt[1], pt[0]] for pt in route["geometry"]["coordinates"]]
+        return {
+            "geometry": geom,
+            "distance_km": round(route["distance"] / 1000.0, 1),
+            "duration_min": int(round(route["duration"] / 60.0)),
+            "live_road": True,
+        }
+    except Exception:
+        total_km = sum(
+            core.haversine_km(waypoints[i][0], waypoints[i][1], waypoints[i + 1][0], waypoints[i + 1][1]) * 1.28
+            for i in range(len(waypoints) - 1)
+        )
+        return {"geometry": waypoints, "distance_km": round(total_km, 1), "live_road": False}
+
+
 def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
-    """
-    Finds the fastest feasible EV route from origin to destination using
-    Dijkstra over the charging network if direct reachability fails.
-    """
-    vkey = p.get("vehicle", "nexon")
-    if vkey not in core.VEHICLES:
-        vkey = "nexon"
-    v = core.VEHICLES[vkey]
-    soc = float(p.get("soc", 80))
+    vkey, v = core.resolve_vehicle(p)
+    soc = float(pred["row"]["soc"])
     soh = float(p.get("soh", 95)) / 100.0
     temp_c = float(p.get("temp", 30))
     rain = int(bool(p.get("rain", False)))
-    avg_speed = min(max(float(p.get("speed", 50)), 25), 95)
+    precond = bool(p.get("preconditioning", False))
+    reserve = float(p.get("reserve_pct", 10))
+    avg_speed = min(max(float(p.get("speed", 55)), 25), 100)
     wh_km = pred["wh_km"]
     usable_wh = v["usable_kwh"] * soh * 1000.0
     full_range_km = usable_wh / wh_km
-    target_soc = float(p.get("target_soc", 85))
+    target_soc = float(p.get("target_soc", 80))
 
     direct_km = core.haversine_km(origin_lat, origin_lng, dest_lat, dest_lng) * 1.28
     direct_arr_soc = soc - (direct_km / full_range_km * 100.0) if full_range_km > 0 else 0.0
 
-    if direct_arr_soc >= 10.0:
-        return {
-            "direct_feasible": True,
-            "total_distance_km": round(direct_km, 1),
-            "total_time_min": int(round(direct_km / avg_speed * 60)),
-            "arrival_soc": round(direct_arr_soc, 1),
-            "stops": [],
-            "total_charge_cost": 0,
-            "message": f"Direct trip ({direct_km:.1f} km) is feasible with {direct_arr_soc:.1f}% arrival SOC.",
-        }
+    if direct_arr_soc >= reserve:
+        osrm = fetch_osrm_route([[origin_lat, origin_lng], [dest_lat, dest_lng]]) if p.get("live_routing", True) else {"geometry": [[origin_lat, origin_lng], [dest_lat, dest_lng]], "live_road": False}
+        road_km = osrm.get("distance_km", direct_km)
+        arr_soc = soc - (road_km / full_range_km * 100.0) if full_range_km > 0 else 0.0
+        if arr_soc >= max(5.0, reserve - 3.0):
+            return {
+                "direct_feasible": True,
+                "feasible": True,
+                "live_road": osrm.get("live_road", False),
+                "geometry": osrm["geometry"],
+                "total_distance_km": round(road_km, 1),
+                "total_time_min": osrm.get("duration_min", int(round(road_km / avg_speed * 60))),
+                "arrival_soc": round(arr_soc, 1),
+                "stops": [],
+                "total_charge_cost": 0,
+                "message": f"Direct {'OSRM road' if osrm.get('live_road') else 'route'} ({road_km:.1f} km) reachable with {arr_soc:.1f}% arrival SOC.",
+            }
 
-    # Nodes: 0 = Origin, 1..N = STATIONS, N+1 = Destination
     N = len(STATIONS)
     DEST = N + 1
     coords = [(origin_lat, origin_lng)] + [(s["lat"], s["lng"]) for s in STATIONS] + [(dest_lat, dest_lng)]
@@ -382,22 +406,25 @@ def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
     def dist_km(i, j):
         return core.haversine_km(coords[i][0], coords[i][1], coords[j][0], coords[j][1]) * 1.28
 
-    # Dijkstra state: (total_time_min, node, current_soc, path_list, total_dist, total_cost)
     pq = [(0.0, 0, soc, [], 0.0, 0)]
     best_time = {}
 
     while pq:
         cur_t, u, cur_soc, path, tot_d, tot_c = heapq.heappop(pq)
         if u == DEST:
+            pts = [[origin_lat, origin_lng]] + [[st["lat"], st["lng"]] for st in path] + [[dest_lat, dest_lng]]
+            osrm = fetch_osrm_route(pts) if p.get("live_routing", True) else {"geometry": pts, "live_road": False}
             return {
                 "direct_feasible": False,
                 "feasible": True,
-                "total_distance_km": round(tot_d, 1),
+                "live_road": osrm.get("live_road", False),
+                "geometry": osrm["geometry"],
+                "total_distance_km": round(osrm.get("distance_km", tot_d), 1),
                 "total_time_min": int(round(cur_t)),
                 "arrival_soc": round(cur_soc, 1),
                 "stops": path,
                 "total_charge_cost": tot_c,
-                "message": f"Recommended {len(path)}-stop charging itinerary ({tot_d:.1f} km, ~{int(round(cur_t))} min total).",
+                "message": f"Recommended {len(path)}-stop itinerary ({round(osrm.get('distance_km', tot_d), 1)} km, ~{int(round(cur_t))} min total).",
             }
 
         state_key = (u, int(cur_soc // 5))
@@ -408,14 +435,12 @@ def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
         if len(path) >= 3:
             continue
 
-        # Try going to Destination
         d_dest = dist_km(u, DEST)
         soc_needed_dest = (d_dest / full_range_km * 100.0) if full_range_km > 0 else 999
-        if cur_soc - soc_needed_dest >= 8.0:
+        if cur_soc - soc_needed_dest >= max(5.0, reserve - 2.0):
             drive_min = d_dest / avg_speed * 60.0
             heapq.heappush(pq, (cur_t + drive_min, DEST, cur_soc - soc_needed_dest, path, tot_d + d_dest, tot_c))
 
-        # Try intermediate stations
         for idx, st in enumerate(STATIONS, start=1):
             if idx == u or any(stop["station_id"] == st["id"] for stop in path):
                 continue
@@ -428,9 +453,10 @@ def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
             drive_min = d_st / avg_speed * 60.0
             now_slot = slots_for(st, eta_min=int(round(cur_t + drive_min)), hours=1, temp_c=temp_c, rain=rain)[0]
             wait_min = now_slot["wait_min"]
-            charge_to = max(target_soc, min(90.0, arr_soc + 45.0))
+            charge_to = max(min(target_soc, 85.0), min(90.0, arr_soc + 45.0))
             kwh, chg_min, cost, _ = core.charge_estimate(
-                vkey, st["power_kw"], arr_soc, charge_to, soh, st["price"], temp_c=temp_c
+                vkey, st["power_kw"], arr_soc, charge_to, soh, st["price"],
+                temp_c=temp_c, preconditioning=precond, custom_ev=p.get("custom_ev")
             )
             stop_info = {
                 "station_id": st["id"],
@@ -460,6 +486,7 @@ def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
     return {
         "direct_feasible": False,
         "feasible": False,
+        "geometry": [[origin_lat, origin_lng], [dest_lat, dest_lng]],
         "total_distance_km": round(direct_km, 1),
         "stops": [],
         "message": "Destination exceeds reachable charging corridor from current SOC. Charge locally first.",
@@ -468,7 +495,6 @@ def plan_ev_route(origin_lat, origin_lng, dest_lat, dest_lng, p, pred):
 
 # ---- QR Code SVG Pass Generator --------------------------------------------
 def build_qr_svg(payload_text):
-    """Generates a crisp inline SVG QR code using qrcode if installed, else deterministic grid."""
     try:
         import qrcode
         qr = qrcode.QRCode(border=1, box_size=1)
@@ -476,16 +502,14 @@ def build_qr_svg(payload_text):
         qr.make(fit=True)
         matrix = qr.get_matrix()
     except Exception:
-        # Lightweight deterministic 15x15 matrix fallback
         h = abs(hash(payload_text))
         matrix = [[((h >> ((r * 15 + c) % 31)) & 1) == 1 for c in range(15)] for r in range(15)]
 
     n = len(matrix)
-    rects = []
-    for r in range(n):
-        for c in range(n):
-            if matrix[r][c]:
-                rects.append(f'<rect x="{c}" y="{r}" width="1" height="1"/>')
+    rects = [
+        f'<rect x="{c}" y="{r}" width="1" height="1"/>'
+        for r in range(n) for c in range(n) if matrix[r][c]
+    ]
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {n} {n}" '
         f'width="110" height="110" shape-rendering="crispEdges">'
@@ -541,18 +565,20 @@ def metrics():
 
 @app.get("/api/environment")
 def environment():
-    """Fetches live weather (temp, wind, rain) & elevation from Open-Meteo."""
+    """Fetches live weather (temp, wind, rain) & optional elevation grade from Open-Meteo."""
     lat = float(request.args.get("lat", 17.44))
     lng = float(request.args.get("lng", 78.38))
+    dest_lat = request.args.get("dest_lat")
+    dest_lng = request.args.get("dest_lng")
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lng}"
         "&current=temperature_2m,precipitation,wind_speed_10m,relative_humidity_2m"
     )
     try:
-        with urllib.request.urlopen(url, timeout=5) as resp:
+        with urllib.request.urlopen(url, timeout=4.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         cur = data.get("current", {})
-        return jsonify({
+        res = {
             "ok": True,
             "temp_c": round(float(cur.get("temperature_2m", 30.0)), 1),
             "precipitation_mm": float(cur.get("precipitation", 0.0)),
@@ -560,7 +586,19 @@ def environment():
             "wind_kmh": round(float(cur.get("wind_speed_10m", 8.0)), 1),
             "humidity_pct": cur.get("relative_humidity_2m"),
             "elevation_m": data.get("elevation", 540),
-        })
+        }
+        if dest_lat is not None and dest_lng is not None:
+            elev_url = f"https://api.open-meteo.com/v1/elevation?latitude={lat},{dest_lat}&longitude={lng},{dest_lng}"
+            try:
+                with urllib.request.urlopen(elev_url, timeout=3.5) as er:
+                    ed = json.loads(er.read().decode("utf-8")).get("elevation", [])
+                if len(ed) == 2:
+                    dist_m = max(1000.0, core.haversine_km(lat, lng, float(dest_lat), float(dest_lng)) * 1280.0)
+                    res["grade_pct"] = round(float(np.clip((ed[1] - ed[0]) / dist_m * 100.0, -8.0, 8.0)), 1)
+                    res["dest_elevation_m"] = ed[1]
+            except Exception:
+                pass
+        return jsonify(res)
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 502
 
@@ -570,27 +608,37 @@ def analyze():
     p = request.get_json(force=True)
     lat = float(p.get("lat", 17.48))
     lng = float(p.get("lng", 78.42))
-    soc = float(p.get("soc", 35))
     soh = float(p.get("soh", 95)) / 100.0
     target = float(p.get("target_soc", 80))
-    vkey = p.get("vehicle", "nexon")
-    if vkey not in core.VEHICLES:
-        vkey = "nexon"
-    avg_speed = min(max(float(p.get("speed", 50)), 20), 110)
+    reserve = float(p.get("reserve_pct", 10))
+    round_trip = bool(p.get("round_trip", False))
+    precond = bool(p.get("preconditioning", False))
+    vkey, v = core.resolve_vehicle(p)
+    avg_speed = min(max(float(p.get("speed", 55)), 20), 120)
     temp_c = float(p.get("temp", 30))
     rain = int(bool(p.get("rain", False)))
 
     pred = predict_range_full(p)
     r = pred["row"]
+    effective_soc = float(r["soc"])
     rng_km = pred["range_km"]
-    static_km = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0 / r["base_wh_km"])
-    reserve_mult = max(soc - 10.0, 0.0) / soc if soc > 0 else 0.0
+    static_km = float(effective_soc / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0 / r["base_wh_km"])
+    reserve_mult = max(effective_soc - reserve, 0.0) / effective_soc if effective_soc > 0 else 0.0
     safe_km = rng_km * reserve_mult
     safe_p10_km = pred["range_p10"] * reserve_mult
 
+    # Modern EV Economics & CO2 tracker (assuming ₹14/kWh blended home+public vs ₹8.5/km petrol SUV)
+    kwh_per_100 = pred["wh_km"] / 10.0
+    cost_per_km = round((pred["wh_km"] / 1000.0) * 14.0, 2)
+    ice_savings_100 = int(round(max(0.0, 850.0 - cost_per_km * 100.0)))
+    co2_saved_100 = 14.2  # ~14.2 kg tailpipe CO2 avoided per 100 km
+
     result = {
         "model_name": MODEL_BUNDLE.get("name", "Stacking Ensemble"),
+        "vehicle_spec": v,
+        "effective_soc": round(effective_soc, 1),
         "consumption_wh_km": round(pred["wh_km"], 1),
+        "efficiency_km_kwh": round(1000.0 / pred["wh_km"], 2),
         "range_km": round(rng_km, 1),
         "range_p10_km": round(pred["range_p10"], 1),
         "range_p90_km": round(pred["range_p90"], 1),
@@ -600,6 +648,13 @@ def analyze():
         "calibration_factor": pred["calibration_factor"],
         "calibration_trips": pred["calibration_trips"],
         "physics_breakdown": pred["physics_breakdown"],
+        "battery_health": core.battery_longevity_advice(v, soh, target, temp_c),
+        "economics": {
+            "kwh_per_100km": round(kwh_per_100, 1),
+            "cost_per_km_inr": cost_per_km,
+            "savings_per_100km_inr": ice_savings_100,
+            "co2_saved_kg_100km": co2_saved_100,
+        },
         "impacts": factor_impacts(p, rng_km),
         "eco_tips": eco_recommendations(p, rng_km),
         "speed_curve": speed_efficiency_curve(p),
@@ -607,28 +662,40 @@ def analyze():
 
     trip = float(p.get("trip_km") or 0)
     if trip > 0:
+        total_trip = trip * (2.0 if round_trip else 1.0)
         result["trip"] = {
-            "km": trip,
-            "reachable": safe_km >= trip,
-            "confident_reachable": safe_p10_km >= trip,
-            "margin_km": round(safe_km - trip, 1),
+            "km": round(total_trip, 1),
+            "round_trip": round_trip,
+            "reachable": safe_km >= total_trip,
+            "confident_reachable": safe_p10_km >= total_trip,
+            "margin_km": round(safe_km - total_trip, 1),
         }
 
-    # Optional destination multi-stop route planning
     if p.get("dest_lat") is not None and p.get("dest_lng") is not None:
         result["route_plan"] = plan_ev_route(
             lat, lng, float(p["dest_lat"]), float(p["dest_lng"]), p, pred
         )
 
+    is_ev_800v = v["architecture_v"] >= 700
     stations = []
     for s in STATIONS:
         d = core.haversine_km(lat, lng, s["lat"], s["lng"]) * 1.28
-        arr_soc = soc * (1.0 - d / rng_km) if rng_km > 0 else 0.0
-        arr_soc_p10 = soc * (1.0 - d / pred["range_p10"]) if pred["range_p10"] > 0 else 0.0
+        arr_soc = effective_soc * (1.0 - d / rng_km) if rng_km > 0 else 0.0
+        arr_soc_p10 = effective_soc * (1.0 - d / pred["range_p10"]) if pred["range_p10"] > 0 else 0.0
         eta = d / avg_speed * 60.0
         now_slot = slots_for(s, eta_min=0, hours=1, temp_c=temp_c, rain=rain)[0]
         kwh, mins, cost, curve = core.charge_estimate(
-            vkey, s["power_kw"], max(arr_soc, 0.0), target, soh, s["price"], temp_c=temp_c
+            vkey, s["power_kw"], max(arr_soc, 0.0), target, soh, s["price"],
+            temp_c=temp_c, preconditioning=precond, custom_ev=p.get("custom_ev")
+        )
+        # 80% vs 100% optimal window comparison
+        _, m80, c80, _ = core.charge_estimate(
+            vkey, s["power_kw"], max(arr_soc, 0.0), 80.0, soh, s["price"],
+            temp_c=temp_c, preconditioning=precond, custom_ev=p.get("custom_ev")
+        )
+        _, m100, c100, _ = core.charge_estimate(
+            vkey, s["power_kw"], max(arr_soc, 0.0), 100.0, soh, s["price"],
+            temp_c=temp_c, preconditioning=precond, custom_ev=p.get("custom_ev")
         )
         wait = now_slot["wait_min"]
         item = {
@@ -639,6 +706,7 @@ def analyze():
             "arrival_soc_p10": round(arr_soc_p10, 1),
             "reachable": arr_soc >= 5.0,
             "confident_reachable": arr_soc_p10 >= 5.0,
+            "is_800v_match": is_ev_800v and s["power_kw"] >= 100,
             "free_now": now_slot["free"],
             "occupancy_pct": now_slot["occupancy_pct"],
             "demand_level": now_slot["demand_level"],
@@ -646,8 +714,11 @@ def analyze():
             "charge_min": mins,
             "charge_kwh": kwh,
             "cost": cost,
+            "window_80_min": m80,
+            "window_100_min": m100,
+            "save_80_min": max(0, m100 - m80),
             "charge_curve": curve,
-            "score": round(eta + wait + mins + 0.1 * cost, 1),
+            "score": round(eta + wait + mins + 0.1 * cost - (4.0 if (is_ev_800v and s["power_kw"] >= 100) else 0.0), 1),
         }
         stations.append(item)
 
@@ -692,14 +763,13 @@ def book():
     s = STATION_BY_ID.get(b.get("station_id"))
     if not s or not b.get("slot_start") or not str(b.get("driver", "")).strip():
         return jsonify({"error": "Please select a station, a slot, and enter driver name."}), 400
-    vkey = b.get("vehicle", "nexon")
-    if vkey not in core.VEHICLES:
-        vkey = "nexon"
+    vkey, v = core.resolve_vehicle(b)
     temp_c = float(b.get("temp", 30.0))
     rain = int(bool(b.get("rain", False)))
     kwh, mins, cost, _ = core.charge_estimate(
         vkey, s["power_kw"], float(b.get("arrival_soc", 20)),
-        float(b.get("target_soc", 80)), float(b.get("soh", 95)) / 100.0, s["price"], temp_c=temp_c,
+        float(b.get("target_soc", 80)), float(b.get("soh", 95)) / 100.0, s["price"],
+        temp_c=temp_c, preconditioning=bool(b.get("preconditioning", False)), custom_ev=b.get("custom_ev")
     )
     with db() as con:
         slot_dt = datetime.strptime(b["slot_start"], "%Y-%m-%dT%H:00")
@@ -712,7 +782,7 @@ def book():
             """INSERT INTO bookings(code,station_id,slot_start,driver,vehicle,plate,arrival_soc,target_soc,
                kwh,minutes,cost,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
-                code, s["id"], b["slot_start"], b["driver"].strip(), core.VEHICLES[vkey]["name"],
+                code, s["id"], b["slot_start"], b["driver"].strip(), v["name"],
                 b.get("plate", "").strip().upper(), b.get("arrival_soc"), b.get("target_soc"),
                 kwh, mins, cost, datetime.now().isoformat(timespec="seconds"),
             ),
@@ -752,10 +822,10 @@ def cancel(code):
 def qr_pass(code):
     with db() as con:
         row = con.execute("SELECT * FROM bookings WHERE code=?", (code,)).fetchone()
-    if not row:
-        payload = f"EVFLOW:{code}"
-    else:
-        payload = f"EVFLOW|{row['code']}|{row['station_id']}|{row['slot_start']}|{row['kwh']}kWh"
+    payload = (
+        f"EVFLOW|{row['code']}|{row['station_id']}|{row['slot_start']}|{row['kwh']}kWh"
+        if row else f"EVFLOW:{code}"
+    )
     return Response(build_qr_svg(payload), mimetype="image/svg+xml")
 
 
@@ -768,9 +838,7 @@ def calibrate():
 
     if request.method == "POST":
         b = request.get_json(force=True)
-        vkey = b.get("vehicle", "nexon")
-        if vkey not in core.VEHICLES:
-            vkey = "nexon"
+        vkey, _ = core.resolve_vehicle(b)
         pred_wh = max(60.0, float(b.get("predicted_wh_km", 160)))
         actual_wh = max(60.0, float(b.get("actual_wh_km", 160)))
         dist = max(1.0, float(b.get("distance_km", 25)))
@@ -792,7 +860,6 @@ def calibrate():
 
 @app.post("/api/batch-predict")
 def batch_predict():
-    """Batch CSV telemetry predictor for fleet & dataset evaluation."""
     payload = request.get_json(force=True)
     csv_text = payload.get("csv", "").strip()
     if not csv_text:
@@ -811,9 +878,6 @@ def batch_predict():
     for i in range(len(df_norm)):
         r = df_norm.iloc[i]
         avail_wh = float(r["soc"] / 100.0 * r["usable_kwh"] * r["soh"] * 1000.0)
-        rng_p50 = avail_wh / float(wh_p50[i])
-        rng_p10 = avail_wh / float(wh_high[i])
-        rng_p90 = avail_wh / float(wh_low[i])
         results.append({
             "row": i + 1,
             "vehicle": core.VEHICLES[r["vehicle"]]["name"],
@@ -821,9 +885,9 @@ def batch_predict():
             "speed": float(r["avg_speed"]),
             "temp_c": float(r["temp_c"]),
             "wh_km": round(float(wh_p50[i]), 1),
-            "range_p10_km": round(rng_p10, 1),
-            "range_p50_km": round(rng_p50, 1),
-            "range_p90_km": round(rng_p90, 1),
+            "range_p10_km": round(avail_wh / float(wh_high[i]), 1),
+            "range_p50_km": round(avail_wh / float(wh_p50[i]), 1),
+            "range_p90_km": round(avail_wh / float(wh_low[i]), 1),
         })
     return jsonify({"count": len(results), "predictions": results})
 

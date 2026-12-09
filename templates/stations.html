@@ -128,16 +128,20 @@
       `);
     });
 
-    // Multi-Stop Route Polyline
+    // Multi-Stop OSRM Road Polyline
     if (destCoords) {
       L.circleMarker(destCoords, { radius: 8, color: '#be123c', weight: 3, fillColor: '#fb7185', fillOpacity: 1 })
         .bindPopup('<b>Destination</b>').addTo(layerGroup);
-      const pts = [[lat, lng]];
-      if (data.route_plan?.stops?.length) {
-        data.route_plan.stops.forEach(st => pts.push([st.lat, st.lng]));
+      let pts = data.route_plan?.geometry;
+      if (!pts || pts.length < 2) {
+        pts = [[lat, lng]];
+        if (data.route_plan?.stops?.length) {
+          data.route_plan.stops.forEach(st => pts.push([st.lat, st.lng]));
+        }
+        pts.push(destCoords);
       }
-      pts.push(destCoords);
-      L.polyline(pts, { color: '#2563eb', weight: 3.5, dashArray: data.route_plan?.direct_feasible ? null : '8,6' }).addTo(layerGroup);
+      const poly = L.polyline(pts, { color: '#2563eb', weight: 4, dashArray: data.route_plan?.live_road ? null : '8,6' }).addTo(layerGroup);
+      map.fitBounds(poly.getBounds(), { padding: [30, 30] });
     }
   }
 
@@ -170,6 +174,7 @@
             <small class="muted">${s.operator || s.type} · ${s.area}</small>
           </div>
           ${s.recommended ? '<span class="badge success">AI Pick</span>' : ''}
+          ${s.is_800v_match ? '<span class="badge info">800V Fast</span>' : ''}
           ${!s.reachable ? '<span class="badge muted">Out of range</span>' : ''}
         </div>
         <div class="station-meta">
@@ -179,7 +184,7 @@
         </div>
         <div class="station-meta">
           <span>${s.free_now}/${s.chargers} free · ML Demand: <b>${s.demand_level}</b> (${s.occupancy_pct}%)</span>
-          <span>Charge ~${s.charge_min} min · ₹${s.cost}</span>
+          <span>Charge ~${s.charge_min}m · ₹${s.cost} (80% saves ${s.save_80_min}m)</span>
         </div>
         <div class="station-meta">
           <span>${(s.amenities || []).join(' · ')}</span>
@@ -236,10 +241,16 @@
       regen_level: saved.regen_level ?? 2,
       ac: saved.ac !== undefined ? saved.ac : true,
       rain: !!saved.rain,
+      preconditioning: !!saved.preconditioning,
+      sentry_mode: !!saved.sentry_mode,
+      v2l_kw: saved.v2l_kw ?? 0,
+      parked_hours: saved.parked_hours ?? 0,
+      reserve_pct: saved.reserve_pct ?? 10,
       target_soc: saved.target_soc || 80,
       lat: baseCoords[0],
       lng: baseCoords[1],
     };
+    if (saved.custom_ev) payload.custom_ev = saved.custom_ev;
     if (destCoords) {
       payload.dest_lat = destCoords[0];
       payload.dest_lng = destCoords[1];
@@ -248,7 +259,7 @@
     initMap(baseCoords[0], baseCoords[1]);
     lastData = await api('/api/analyze', payload);
 
-    const vName = cfg.vehicles[payload.vehicle]?.name || 'EV';
+    const vName = lastData.vehicle_spec?.name || cfg.vehicles[payload.vehicle]?.name || 'EV';
     document.getElementById('stSummaryPill').textContent =
       `${vName} · ${soc}% SOC → P50: ${lastData.range_km} km (P10: ${lastData.range_p10_km} km)`;
 

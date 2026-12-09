@@ -75,7 +75,7 @@ def train(verbose=True):
     os.makedirs(os.path.join(BASE, "model"), exist_ok=True)
 
     # ---- 1. Range & Energy Consumption Ensemble ----------------------------
-    df = generate_dataset(15000, seed=42)
+    df = generate_dataset(18000, seed=42)
     df.to_csv(DATA_CSV, index=False)
     X, y = build_features(df), df["consumption_wh_km"]
 
