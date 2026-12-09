@@ -1,0 +1,5 @@
+.vercel
+.DS_Store
+__pycache__/
+*.py[cod]
+bookings.db

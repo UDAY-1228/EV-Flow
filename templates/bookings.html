@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+
+{% block title %}EV Flow | Digital QR Passes{% endblock %}
+
+{% block content %}
+<section class="page-header split-head">
+  <div>
+    <span class="eyebrow">Pre-Booked Charging Sessions</span>
+    <h2>Digital QR Charging Passes</h2>
+  </div>
+  <div class="header-pills">
+    <button id="exportCsv" class="button small primary" style="width:auto">Export CSV</button>
+  </div>
+</section>
+
+<section class="panel-card wide">
+  <div id="bookingList" class="pass-grid"></div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  let cachedRows = [];
+
+  async function api(url, body) {
+    const options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
+    const response = await fetch(url, options);
+    const json = await response.json();
+    if (!response.ok) throw new Error(json.error || 'Request failed');
+    return json;
+  }
+
+  async function loadBookings() {
+    const rows = await api('/api/bookings');
+    cachedRows = rows;
+    const container = document.getElementById('bookingList');
+
+    if (!rows.length) {
+      container.innerHTML = '<div class="empty-box">No charging passes yet. Reserve a slot from the Predictor Cockpit or Live Map to generate a QR pass.</div>';
+      return;
+    }
+
+    container.innerHTML = rows.map(row => `
+      <article class="pass-card ${row.status === 'CONFIRMED' ? '' : 'cancelled-pass'}">
+        <div class="pass-info">
+          <div class="station-top" style="margin-bottom:8px">
+            <strong class="pass-code">${row.code}</strong>
+            <span class="status ${row.status === 'CONFIRMED' ? 'confirmed' : 'cancelled'}">${row.status}</span>
+          </div>
+          <h3 style="margin:0 0 6px">${row.station_name}</h3>
+          <p class="muted small" style="margin:0 0 8px">
+            Slot: <b>${row.slot_start.replace('T', ' ')}</b><br>
+            Driver: <b>${row.driver}</b> ${row.plate ? `(${row.plate})` : ''}<br>
+            Vehicle: ${row.vehicle}<br>
+            Energy: <b>${row.kwh} kWh</b> · ~<b>${row.minutes} min</b> · <b>₹${row.cost}</b>
+          </p>
+          ${row.status === 'CONFIRMED'
+            ? `<button class="button small booking-cancel" type="button" data-code="${row.code}">Cancel Pass</button>`
+            : ''}
+        </div>
+        <div class="pass-qr">
+          <img src="${row.qr_url}" alt="QR Pass ${row.code}" class="qr-img">
+          <small class="muted">Scan at charger</small>
+        </div>
+      </article>
+    `).join('');
+
+    document.querySelectorAll('[data-code]').forEach(button => {
+      button.addEventListener('click', async () => {
+        await api('/api/cancel/' + button.dataset.code, {});
+        loadBookings();
+      });
+    });
+  }
+
+  document.getElementById('exportCsv').addEventListener('click', () => {
+    if (!cachedRows.length) return alert('No bookings to export.');
+    const cols = ['code', 'station_name', 'slot_start', 'driver', 'vehicle', 'plate', 'kwh', 'minutes', 'cost', 'status'];
+    const csv = [cols.join(',')].concat(
+      cachedRows.map(r => cols.map(c => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(','))
+    ).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'evflow_bookings.csv';
+    a.click();
+  });
+
+  loadBookings().catch(err => {
+    document.getElementById('bookingList').innerHTML = '<div class="error-box">Bookings could not be loaded.</div>';
+    console.error(err);
+  });
+</script>
+{% endblock %}

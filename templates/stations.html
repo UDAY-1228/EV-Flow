@@ -1,0 +1,290 @@
+{% extends "base.html" %}
+
+{% block title %}EV Flow | Live Charging Map & Route Planner{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+{% endblock %}
+
+{% block content %}
+<section class="page-header split-head">
+  <div>
+    <span class="eyebrow">Geospatial Range Isochrone &amp; ML Demand Ranking</span>
+    <h2>Live Charging Stations &amp; Multi-Stop Route Map</h2>
+  </div>
+  <div class="header-pills">
+    <span class="pill" id="stSummaryPill">Loading telemetry...</span>
+  </div>
+</section>
+
+<section class="panel-card wide" style="margin-bottom:18px">
+  <div class="toolbar">
+    <label>Origin Location
+      <select id="stationLocation"></select>
+    </label>
+    <label>SOC (%)
+      <input type="number" id="stSoc" min="5" max="100" value="45" style="width:90px">
+    </label>
+    <label>Destination Corridor
+      <select id="stDest"></select>
+    </label>
+    <label>Sort By
+      <select id="stSort">
+        <option value="score">AI Score (Optimal)</option>
+        <option value="distance">Nearest Distance</option>
+        <option value="power">Fastest Charger (kW)</option>
+        <option value="cost">Lowest Charging Cost</option>
+      </select>
+    </label>
+    <button id="refreshStations" class="button primary small" style="width:auto">Refresh Analysis</button>
+  </div>
+
+  <div class="filter-bar">
+    <button class="chip active" data-filter="all">All Stations</button>
+    <button class="chip" data-filter="reachable">Reachable Only</button>
+    <button class="chip" data-filter="fast">DC Fast (≥50 kW)</button>
+    <button class="chip" data-filter="lowwait">Available Now</button>
+  </div>
+
+  <div id="map" class="map-box">
+    <p class="muted pad">Interactive map loading (OpenStreetMap). Click anywhere on the map to relocate your EV.</p>
+  </div>
+  <div id="stRouteBanner"></div>
+</section>
+
+<section class="panel-card wide">
+  <div id="stationCards" class="result-grid"></div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  const STORAGE_KEY = 'evflow_state_v2';
+  let cfg = null;
+  let lastData = null;
+  let activeFilter = 'all';
+  let customLoc = null;
+  let map = null;
+  let layerGroup = null;
+
+  async function api(url, body) {
+    const options = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
+    const r = await fetch(url, options);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Request failed');
+    return j;
+  }
+
+  function getSavedState() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); } catch (_) { return {}; }
+  }
+
+  function initMap(lat, lng) {
+    if (typeof L === 'undefined') return;
+    if (map) return;
+    map = L.map('map').setView([lat, lng], 12);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 18,
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+    layerGroup = L.layerGroup().addTo(map);
+    map.on('click', ev => {
+      customLoc = [ev.latlng.lat, ev.latlng.lng];
+      loadStations();
+    });
+  }
+
+  function renderMapLayers(lat, lng, data, destCoords) {
+    if (!map || !layerGroup) return;
+    layerGroup.clearLayers();
+
+    // P50 and Safe range circles (adjusted for ~1.28 road tortuosity)
+    const p50RadiusM = (data.range_km / 1.28) * 1000;
+    const safeRadiusM = (data.safe_range_km / 1.28) * 1000;
+    L.circle([lat, lng], { radius: p50RadiusM, color: '#0ea5a4', weight: 1.5, dashArray: '6,6', fillOpacity: 0.04 }).addTo(layerGroup);
+    L.circle([lat, lng], { radius: safeRadiusM, color: '#10b981', weight: 2, fillColor: '#10b981', fillOpacity: 0.07 }).addTo(layerGroup);
+
+    // Vehicle Marker
+    L.circleMarker([lat, lng], { radius: 9, color: '#11263d', weight: 3, fillColor: '#38bdf8', fillOpacity: 1 })
+      .bindPopup(`<b>Your EV</b><br>P50 Range: ${data.range_km} km<br>Safe: ${data.safe_range_km} km`)
+      .addTo(layerGroup);
+
+    // Stations
+    data.stations.forEach(s => {
+      const color = s.recommended ? '#10b981' : (!s.reachable ? '#94a3b8' : (s.free_now > 0 ? '#2563eb' : '#f59e0b'));
+      const marker = L.circleMarker([s.lat, s.lng], {
+        radius: s.recommended ? 10 : 7,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: color,
+        fillOpacity: 0.95
+      }).addTo(layerGroup);
+      marker.bindPopup(`
+        <b>${s.name}</b> ${s.recommended ? '(AI Pick)' : ''}<br>
+        ${s.distance_km} km · ETA ${s.eta_min}m · Arrive ${Math.max(s.arrival_soc, 0).toFixed(0)}%<br>
+        ${s.power_kw} kW · ${s.free_now}/${s.chargers} free (${s.demand_level})<br>
+        <a href="/dashboard?station=${encodeURIComponent(s.id)}">Pre-book Slot →</a>
+      `);
+    });
+
+    // Multi-Stop Route Polyline
+    if (destCoords) {
+      L.circleMarker(destCoords, { radius: 8, color: '#be123c', weight: 3, fillColor: '#fb7185', fillOpacity: 1 })
+        .bindPopup('<b>Destination</b>').addTo(layerGroup);
+      const pts = [[lat, lng]];
+      if (data.route_plan?.stops?.length) {
+        data.route_plan.stops.forEach(st => pts.push([st.lat, st.lng]));
+      }
+      pts.push(destCoords);
+      L.polyline(pts, { color: '#2563eb', weight: 3.5, dashArray: data.route_plan?.direct_feasible ? null : '8,6' }).addTo(layerGroup);
+    }
+  }
+
+  function renderCards() {
+    if (!lastData) return;
+    const sortBy = document.getElementById('stSort').value;
+    let stations = [...lastData.stations];
+
+    if (activeFilter === 'reachable') stations = stations.filter(s => s.reachable);
+    if (activeFilter === 'fast') stations = stations.filter(s => s.power_kw >= 50);
+    if (activeFilter === 'lowwait') stations = stations.filter(s => s.free_now > 0);
+
+    if (sortBy === 'distance') stations.sort((a, b) => a.distance_km - b.distance_km);
+    else if (sortBy === 'power') stations.sort((a, b) => b.power_kw - a.power_kw);
+    else if (sortBy === 'cost') stations.sort((a, b) => a.cost - b.cost);
+    else stations.sort((a, b) => (a.reachable === b.reachable ? a.score - b.score : a.reachable ? -1 : 1));
+
+    const cards = document.getElementById('stationCards');
+    if (!stations.length) {
+      cards.innerHTML = '<div class="empty-box">No stations match the active filter.</div>';
+      return;
+    }
+
+    const locName = document.getElementById('stationLocation').value;
+    cards.innerHTML = stations.map(s => `
+      <article class="station-card ${s.reachable ? 'good' : 'bad'} ${s.recommended ? 'recommended' : ''}">
+        <div class="station-top">
+          <div>
+            <h3>${s.name}</h3>
+            <small class="muted">${s.operator || s.type} · ${s.area}</small>
+          </div>
+          ${s.recommended ? '<span class="badge success">AI Pick</span>' : ''}
+          ${!s.reachable ? '<span class="badge muted">Out of range</span>' : ''}
+        </div>
+        <div class="station-meta">
+          <span><b>${s.distance_km} km</b> · ${s.eta_min} min</span>
+          <span>Arrive <b>${Math.max(s.arrival_soc, 0).toFixed(0)}%</b> (P10: ${Math.max(s.arrival_soc_p10, 0).toFixed(0)}%)</span>
+          <span><b>${s.power_kw} kW</b> · ₹${s.price}/kWh</span>
+        </div>
+        <div class="station-meta">
+          <span>${s.free_now}/${s.chargers} free · ML Demand: <b>${s.demand_level}</b> (${s.occupancy_pct}%)</span>
+          <span>Charge ~${s.charge_min} min · ₹${s.cost}</span>
+        </div>
+        <div class="station-meta">
+          <span>${(s.amenities || []).join(' · ')}</span>
+        </div>
+        <div class="station-footer">
+          <strong>AI Score: ${s.score}</strong>
+          <button class="prebook-button" type="button" data-station-id="${s.id}" ${s.reachable ? '' : 'disabled'}>Pre-book Slot</button>
+        </div>
+      </article>
+    `).join('');
+
+    document.querySelectorAll('.prebook-button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        window.location.href = `/dashboard?station=${encodeURIComponent(btn.dataset.stationId)}&location=${encodeURIComponent(locName)}`;
+      });
+    });
+  }
+
+  async function loadStations() {
+    if (!cfg) {
+      cfg = await api('/api/config');
+      const saved = getSavedState();
+      const locSel = document.getElementById('stationLocation');
+      locSel.innerHTML = Object.keys(cfg.locations).map(k => `<option value="${k}">${k}</option>`).join('');
+      if (saved.preset && cfg.locations[saved.preset]) locSel.value = saved.preset;
+      else locSel.value = 'Kukatpally';
+
+      const destSel = document.getElementById('stDest');
+      destSel.innerHTML = Object.keys(cfg.destinations).map(k => `<option value="${k}">${k}</option>`).join('');
+      if (saved.destPreset && cfg.destinations[saved.destPreset] !== undefined) destSel.value = saved.destPreset;
+      if (saved.soc) document.getElementById('stSoc').value = saved.soc;
+    }
+
+    const saved = getSavedState();
+    const locName = document.getElementById('stationLocation').value;
+    const baseCoords = customLoc || cfg.locations[locName];
+    const destName = document.getElementById('stDest').value;
+    const destCoords = cfg.destinations[destName] || null;
+    const soc = +document.getElementById('stSoc').value || 45;
+
+    const payload = {
+      vehicle: saved.vehicle || 'nexon',
+      soc: soc,
+      soh: saved.soh || 95,
+      speed: saved.speed || 55,
+      traffic: saved.traffic ?? 35,
+      temp: saved.temp ?? 32,
+      wind_kmh: saved.wind_kmh ?? 5,
+      grade_pct: saved.grade_pct ?? 0.5,
+      load: saved.load ?? 120,
+      tire_psi_delta: saved.tire_psi_delta ?? 0,
+      road: saved.road || 'city',
+      style: saved.style || 'normal',
+      regen_level: saved.regen_level ?? 2,
+      ac: saved.ac !== undefined ? saved.ac : true,
+      rain: !!saved.rain,
+      target_soc: saved.target_soc || 80,
+      lat: baseCoords[0],
+      lng: baseCoords[1],
+    };
+    if (destCoords) {
+      payload.dest_lat = destCoords[0];
+      payload.dest_lng = destCoords[1];
+    }
+
+    initMap(baseCoords[0], baseCoords[1]);
+    lastData = await api('/api/analyze', payload);
+
+    const vName = cfg.vehicles[payload.vehicle]?.name || 'EV';
+    document.getElementById('stSummaryPill').textContent =
+      `${vName} · ${soc}% SOC → P50: ${lastData.range_km} km (P10: ${lastData.range_p10_km} km)`;
+
+    const banner = document.getElementById('stRouteBanner');
+    if (lastData.route_plan) {
+      const rp = lastData.route_plan;
+      banner.innerHTML = rp.direct_feasible
+        ? `<div class="trip ok" style="margin-top:12px">${rp.message}</div>`
+        : rp.feasible
+          ? `<div class="trip warn" style="margin-top:12px">${rp.message} Stops: ${rp.stops.map(s => `${s.name} (${s.charge_min}m)`).join(' → ')}</div>`
+          : `<div class="trip no" style="margin-top:12px">${rp.message}</div>`;
+    } else {
+      banner.innerHTML = '';
+    }
+
+    renderMapLayers(baseCoords[0], baseCoords[1], lastData, destCoords);
+    renderCards();
+  }
+
+  document.getElementById('stationLocation').addEventListener('change', () => { customLoc = null; loadStations(); });
+  document.getElementById('stDest').addEventListener('change', loadStations);
+  document.getElementById('stSoc').addEventListener('change', loadStations);
+  document.getElementById('stSort').addEventListener('change', renderCards);
+  document.getElementById('refreshStations').addEventListener('click', loadStations);
+  document.querySelectorAll('.chip').forEach(ch => {
+    ch.addEventListener('click', () => {
+      document.querySelectorAll('.chip').forEach(x => x.classList.remove('active'));
+      ch.classList.add('active');
+      activeFilter = ch.dataset.filter;
+      renderCards();
+    });
+  });
+
+  loadStations().catch(err => {
+    document.getElementById('stationCards').innerHTML = '<p class="error-box">Could not load station data.</p>';
+    console.error(err);
+  });
+</script>
+{% endblock %}

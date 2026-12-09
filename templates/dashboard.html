@@ -1,0 +1,262 @@
+{% extends "base.html" %}
+
+{% block title %}EV Flow | Predictor Cockpit{% endblock %}
+
+{% block content %}
+<div class="page-header split-head">
+  <div>
+    <span class="eyebrow">Real-Time Telemetry &amp; Stacking ML Inference</span>
+    <h2>EV Range Predictor Cockpit</h2>
+  </div>
+  <div class="header-pills">
+    <span class="pill" id="modelBadge">Model: Stacking Ensemble</span>
+    <span class="pill accent" id="calBadge">Driver Calibration: 1.000x</span>
+  </div>
+</div>
+
+<main class="dashboard-shell">
+  <aside class="card controls-card">
+    <h2>1 · Vehicle &amp; Battery</h2>
+    <label>Vehicle
+      <select id="vehicle"></select>
+    </label>
+    <div class="spec-strip" id="vehSpecs"></div>
+
+    <label>State of Charge (SOC): <b id="socV">45</b>%
+      <input type="range" id="soc" min="5" max="100" value="45">
+    </label>
+    <label>Battery Health (SOH): <b id="sohV">95</b>%
+      <input type="range" id="soh" min="75" max="100" value="95">
+    </label>
+    <label>Target Charge Limit: <b id="target_socV">80</b>%
+      <input type="range" id="target_soc" min="50" max="100" step="5" value="80">
+    </label>
+
+    <h2 style="margin-top:16px">2 · Kinematics &amp; Environment</h2>
+    <label>Avg. Cruise Speed: <b id="speedV">55</b> km/h
+      <input type="range" id="speed" min="15" max="120" value="55">
+    </label>
+    <label>Traffic Congestion: <b id="trafficV">35</b>%
+      <input type="range" id="traffic" min="0" max="100" value="35">
+    </label>
+    <label>Ambient Temperature: <b id="tempV">32</b> °C
+      <input type="range" id="temp" min="-2" max="46" value="32">
+    </label>
+    <label>Headwind / Tailwind: <b id="wind_kmhV">5</b> km/h
+      <input type="range" id="wind_kmh" min="-35" max="40" value="5">
+    </label>
+    <label>Elevation Grade: <b id="grade_pctV">0.5</b>%
+      <input type="range" id="grade_pct" min="-8" max="8" step="0.5" value="0.5">
+    </label>
+    <label>Payload (Passengers + Cargo): <b id="loadV">120</b> kg
+      <input type="range" id="load" min="0" max="450" step="10" value="120">
+    </label>
+    <label>Tire Pressure Offset: <b id="tire_psi_deltaV">0</b> PSI
+      <input type="range" id="tire_psi_delta" min="-8" max="4" step="1" value="0">
+    </label>
+
+    <div class="row2">
+      <label>Road
+        <select id="road">
+          <option value="city">City</option>
+          <option value="highway">Highway</option>
+          <option value="hilly">Hilly</option>
+        </select>
+      </label>
+      <label>Driving Style
+        <select id="style">
+          <option value="eco">Eco</option>
+          <option value="normal" selected>Normal</option>
+          <option value="aggressive">Aggressive</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="row2">
+      <label>Regen Level
+        <select id="regen_level">
+          <option value="0">0 · Off</option>
+          <option value="1">1 · Low</option>
+          <option value="2" selected>2 · Medium</option>
+          <option value="3">3 · One-Pedal</option>
+        </select>
+      </label>
+      <label>Trip Distance (km)
+        <input type="number" id="trip_km" placeholder="e.g. 160" min="0">
+      </label>
+    </div>
+
+    <div class="row2 chk">
+      <label><input type="checkbox" id="ac" checked> AC / Heater ON</label>
+      <label><input type="checkbox" id="rain"> Rain / Wet</label>
+    </div>
+
+    <h2 style="margin-top:16px">3 · Origin &amp; Corridor</h2>
+    <label>Start Location
+      <select id="preset"></select>
+    </label>
+    <label>Corridor Destination (Multi-Stop Planner)
+      <select id="destPreset"></select>
+    </label>
+    <div class="row2">
+      <button class="ghost" type="button" id="btnGps">My GPS</button>
+      <button class="ghost" type="button" id="btnWeather">Live Weather</button>
+    </div>
+    <small id="locInfo" class="muted"></small>
+  </aside>
+
+  <section>
+    <nav class="tabs">
+      <button class="tab active" data-tab="range">Range &amp; Physics</button>
+      <button class="tab" data-tab="book">Pre-book &amp; Demand</button>
+      <button class="tab" data-tab="calibrate">Driver Calibration</button>
+      <button class="tab" data-tab="model">Model Summary</button>
+    </nav>
+
+    <!-- RANGE & PHYSICS TAB -->
+    <div class="panel active" id="tab-range">
+      <div class="grid2">
+        <div class="card center">
+          <h3>AI Predicted Range (P50)</h3>
+          <svg viewBox="0 0 200 200" class="gauge">
+            <circle cx="100" cy="100" r="80" class="g-bg"/>
+            <circle cx="100" cy="100" r="80" class="g-fg" id="gArc" transform="rotate(-90 100 100)"/>
+            <text x="100" y="96" text-anchor="middle" class="g-num" id="gNum">--</text>
+            <text x="100" y="122" text-anchor="middle" class="g-unit">km expected</text>
+          </svg>
+          <div class="confidence-strip">
+            <div><small>Conservative (P10)</small><strong id="p10Km">-- km</strong></div>
+            <div><small>Safe (10% res.)</small><strong id="safeKm">-- km</strong></div>
+            <div><small>Optimistic (P90)</small><strong id="p90Km">-- km</strong></div>
+          </div>
+          <p class="muted small" style="margin-top:10px">Net Consumption: <b id="whkm">--</b> Wh/km</p>
+        </div>
+
+        <div class="card">
+          <h3>AI vs. Traditional Static Dashboard</h3>
+          <div class="cmp"><span>Static Rated</span><div class="bar"><i id="barStatic" class="gray"></i></div><b id="valStatic">--</b></div>
+          <div class="cmp"><span>AI P50 Estimate</span><div class="bar"><i id="barAI" class="green"></i></div><b id="valAI">--</b></div>
+          <p class="muted small" id="cmpNote"></p>
+          <div id="tripBox"></div>
+          <div id="routePlanBox"></div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h3>Physics Energy Breakdown (Wh/km)</h3>
+          <div id="physicsBars"></div>
+        </div>
+        <div class="card">
+          <h3>AI Eco-Coach Recommendations</h3>
+          <div id="ecoTips"></div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <h3>Speed vs. Range Optimization Curve</h3>
+          <canvas id="speedChart" width="500" height="220"></canvas>
+          <p class="muted small" id="speedOptNote"></p>
+        </div>
+        <div class="card">
+          <h3>Counterfactual Explainable AI (km lost per factor)</h3>
+          <div id="impacts"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- PRE-BOOK & DEMAND TAB -->
+    <div class="panel" id="tab-book">
+      <div class="card">
+        <div class="split-head">
+          <div>
+            <h3 id="bkTitle">Recommended Charging Hubs</h3>
+            <p class="muted" id="bkSub">Pick a station below or from the Live Map to view 12-hour ML demand forecasts and CC-CV charge curves.</p>
+          </div>
+          <a class="button small primary" href="/stations" style="width:auto">Open Interactive Map</a>
+        </div>
+        <div id="quickStations" class="quick-station-row"></div>
+      </div>
+
+      <div id="bookEmpty" class="note">Select a reachable station above to inspect its ML queue forecast, CC-CV charging curve, and reserve a slot.</div>
+
+      <div id="bookArea" style="display:none">
+        <div class="grid2">
+          <div class="card">
+            <h3>12-Hour ML Demand &amp; Occupancy Forecast</h3>
+            <canvas id="demandChart" width="460" height="190"></canvas>
+          </div>
+          <div class="card">
+            <h3>Non-Linear CC-CV Charging Taper Curve</h3>
+            <canvas id="chargeCurveChart" width="460" height="190"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Reserve Time Slot</h3>
+          <div class="row2">
+            <label>Driver Name<input type="text" id="bkName" placeholder="Your name"></label>
+            <label>Vehicle Plate<input type="text" id="bkPlate" placeholder="TS09 EV 2026"></label>
+          </div>
+          <div class="slots" id="slotGrid"></div>
+          <div class="summary" id="bkSummary">Select a feasible time slot above to see the exact CC-CV charging estimate.</div>
+          <button class="primary" id="btnConfirm" disabled>Confirm Booking &amp; Generate QR Pass</button>
+          <div id="bkResult"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- DRIVER CALIBRATION TAB -->
+    <div class="panel" id="tab-calibrate">
+      <div class="grid2">
+        <div class="card">
+          <h3>Online Driver Calibration Feedback</h3>
+          <p class="muted small">
+            Log an actual completed trip's energy consumption. EV Flow computes an Exponentially Weighted Moving Average (EWMA) multiplier to personalize predictions for your driving style and vehicle degradation.
+          </p>
+          <div class="row2">
+            <label>Predicted Wh/km<input type="number" id="calPredWh" min="60" max="400" step="1"></label>
+            <label>Actual Observed Wh/km<input type="number" id="calActualWh" min="60" max="400" step="1" placeholder="e.g. 168"></label>
+          </div>
+          <label>Trip Distance (km)<input type="number" id="calDist" value="32" min="1" max="600"></label>
+          <div class="row2">
+            <button class="primary" type="button" id="btnLogTrip">Log Trip &amp; Calibrate</button>
+            <button class="ghost" type="button" id="btnResetCal">Reset Calibration</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Recent Calibration Telemetry</h3>
+          <div id="calLogs"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODEL SUMMARY TAB -->
+    <div class="panel" id="tab-model">
+      <div class="card">
+        <div class="split-head">
+          <h3>Model Leaderboard</h3>
+          <a class="button small primary" href="/insights" style="width:auto">Open Full ML Lab &amp; Batch CSV</a>
+        </div>
+        <div id="modelTable"></div>
+        <p class="muted small" id="dsInfo" style="margin-top:12px"></p>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h3>Permutation Feature Importance</h3>
+          <div id="featImp"></div>
+        </div>
+        <div class="card">
+          <h3>Actual vs. Predicted Range (P10–P90 Band)</h3>
+          <canvas id="scatter" width="520" height="240"></canvas>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/app.js"></script>
+{% endblock %}

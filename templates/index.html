@@ -1,0 +1,114 @@
+{% extends "base.html" %}
+
+{% block title %}EV Flow | AI Range Predictor & Smart Charging{% endblock %}
+
+{% block content %}
+<section class="hero">
+  <div class="hero-copy">
+    <span class="eyebrow">Physics-Informed Stacking ML &amp; Route Intelligence</span>
+    <h1>Precision EV range prediction for real-world roads.</h1>
+    <p>
+      Powered by a longitudinal vehicle dynamics engine, a multi-model Stacking Ensemble with
+      Conformal Quantile uncertainty bounds (P10–P90), ML charger-queue forecasting, and
+      multi-stop Dijkstra trip planning.
+    </p>
+    <div class="hero-actions">
+      <a class="button primary" href="/dashboard">Launch Predictor Cockpit</a>
+      <a class="button secondary" href="/stations">Explore Charging Map</a>
+      <a class="button secondary" href="/insights">Inspect ML Benchmarks</a>
+    </div>
+    <div class="mini-stats">
+      <div class="stat-box">
+        <strong>Winning Architecture</strong>
+        <span id="ovModel">Stacking Ensemble</span>
+      </div>
+      <div class="stat-box">
+        <strong>Validation R² / MAE</strong>
+        <span id="ovAccuracy">R² 0.9858 · ±6.2 km</span>
+      </div>
+      <div class="stat-box">
+        <strong>Fleet &amp; Network</strong>
+        <span>8 EVs · 16 Charging Hubs</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="hero-panel">
+    <div class="panel-card compact dark-glass">
+      <div class="panel-head">
+        <span>Live Telemetry Snapshot</span>
+        <span class="badge success" id="ovBadge">P10–P90 Calibrated</span>
+      </div>
+      <div class="big-number" id="ovRange">-- km</div>
+      <div class="metric-row">
+        <span>Confidence Band (P10–P90)</span>
+        <strong id="ovBand">--</strong>
+      </div>
+      <div class="metric-row">
+        <span>Safe Range (10% reserve)</span>
+        <strong id="ovSafe">--</strong>
+      </div>
+      <div class="metric-row">
+        <span>Energy Consumption</span>
+        <strong id="ovWh">--</strong>
+      </div>
+      <div class="metric-row">
+        <span>vs. Static Dashboard</span>
+        <strong id="ovGain">--</strong>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="feature-grid">
+  <article class="feature-card">
+    <span class="feature-tag">01 · Physics + ML</span>
+    <h3>Stacking Ensemble + CQR Bounds</h3>
+    <p>Fuses HistGradientBoosting, ExtraTrees, Random Forest, and an MLP Neural Network with Conformal Quantile Regression to predict P10/P50/P90 range.</p>
+  </article>
+
+  <article class="feature-card">
+    <span class="feature-tag">02 · Vehicle Dynamics</span>
+    <h3>Electro-Thermal Energy Breakdown</h3>
+    <p>Decomposes every Wh/km into aerodynamic drag, rolling resistance, elevation grade, stop-and-go losses, heat-pump/PTC HVAC, and regenerative braking recovery.</p>
+  </article>
+
+  <article class="feature-card">
+    <span class="feature-tag">03 · Charging &amp; Routing</span>
+    <h3>CC-CV Curves &amp; Multi-Stop Planner</h3>
+    <p>Integrates non-linear DC fast-charge taper curves, ML station occupancy forecasts, and Dijkstra multi-stop routing with QR charging passes.</p>
+  </article>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function loadOverview() {
+    try {
+      const [m, d] = await Promise.all([
+        fetch('/api/metrics').then(r => r.json()),
+        fetch('/api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            vehicle: 'nexon', soc: 65, soh: 96, speed: 60, traffic: 35,
+            temp: 33, load: 120, road: 'city', style: 'normal', ac: true,
+            rain: false, wind_kmh: 8, grade_pct: 1.0, tire_psi_delta: -1,
+            regen_level: 2, lat: 17.44, lng: 78.37
+          })
+        }).then(r => r.json())
+      ]);
+      const best = m.models.find(x => x.model === m.best_model) || m.models[0];
+      document.getElementById('ovModel').textContent = m.best_model;
+      document.getElementById('ovAccuracy').textContent = `R² ${best.r2} · ±${best.range_mae_km} km`;
+      document.getElementById('ovRange').textContent = `${Math.round(d.range_km)} km`;
+      document.getElementById('ovBand').textContent = `${Math.round(d.range_p10_km)}–${Math.round(d.range_p90_km)} km`;
+      document.getElementById('ovSafe').textContent = `${Math.round(d.safe_range_km)} km`;
+      document.getElementById('ovWh').textContent = `${d.consumption_wh_km} Wh/km`;
+      const diff = Math.round(d.static_range_km - d.range_km);
+      document.getElementById('ovGain').textContent = diff >= 0 ? `Prevents ${diff} km over-est.` : `+${-diff} km bonus`;
+    } catch (e) { console.error(e); }
+  }
+  loadOverview();
+</script>
+{% endblock %}

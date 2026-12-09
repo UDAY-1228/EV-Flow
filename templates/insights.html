@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+
+{% block title %}EV Flow | ML Performance Lab{% endblock %}
+
+{% block content %}
+<section class="page-header split-head">
+  <div>
+    <span class="eyebrow">Stacking Ensemble, CQR Uncertainty &amp; Demand Forecaster</span>
+    <h2>ML Model Performance Lab</h2>
+  </div>
+  <div class="header-pills" id="labPills"></div>
+</section>
+
+<section class="insights-grid" style="margin-bottom:20px">
+  <article class="panel-card">
+    <h3>6-Model Leaderboard (3,000 Test Samples)</h3>
+    <div id="modelTable"></div>
+    <p class="muted small" id="dsMeta" style="margin-top:10px"></p>
+  </article>
+
+  <article class="panel-card">
+    <h3>Permutation Feature Importance (XAI)</h3>
+    <div id="featureWeights"></div>
+  </article>
+</section>
+
+<section class="insights-grid" style="margin-bottom:20px">
+  <article class="panel-card">
+    <h3>Actual vs. Predicted Range (with P10–P90 CQR Intervals)</h3>
+    <canvas id="scatterCanvas" width="540" height="270"></canvas>
+  </article>
+
+  <article class="panel-card">
+    <h3>Prediction Residual Error Distribution (km)</h3>
+    <canvas id="residualCanvas" width="540" height="270"></canvas>
+  </article>
+</section>
+
+<section class="panel-card wide">
+  <div class="split-head" style="margin-bottom:12px">
+    <div>
+      <h3>Batch Telemetry CSV Predictor</h3>
+      <p class="muted small" style="margin:4px 0 0">Run vectorized P10 / P50 / P90 range inference across custom trip telemetry rows.</p>
+    </div>
+    <button id="runBatch" class="button small primary" style="width:auto">Run Batch Inference</button>
+  </div>
+  <textarea id="batchCsv" rows="6" class="csv-input">vehicle,soc,soh,speed,traffic,temp,wind_kmh,grade_pct,load,tire_psi_delta,regen_level,road,style,ac,rain
+nexon,75,96,60,30,32,5,1.0,120,0,2,city,normal,1,0
+ioniq5,80,98,95,15,24,-10,0.0,150,0,3,highway,eco,1,0
+tiago,40,91,45,65,38,12,3.5,240,-4,1,hilly,aggressive,1,1
+model3,85,97,85,20,10,15,-2.0,90,0,3,highway,normal,1,0
+byd_atto3,55,95,50,50,28,0,0.5,180,-2,2,city,eco,0,0</textarea>
+  <div id="batchResult" style="margin-top:14px"></div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  async function api(url, body) {
+    const opt = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
+    const r = await fetch(url, opt);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Request failed');
+    return j;
+  }
+
+  function drawScatter(pts) {
+    const c = document.getElementById('scatterCanvas'), g = c.getContext('2d');
+    const W = c.width, H = c.height, pad = 40;
+    g.clearRect(0, 0, W, H);
+    const mx = Math.max(...pts.map(p => Math.max(p[0], p[1]))) * 1.05;
+    const X = v => pad + (v / mx) * (W - pad * 2);
+    const Y = v => H - pad - (v / mx) * (H - pad * 2);
+
+    g.strokeStyle = '#cbd5e1'; g.fillStyle = '#64748b'; g.font = '11px Inter, sans-serif';
+    for (let t = 0; t <= mx; t += 100) {
+      g.beginPath(); g.moveTo(X(t), pad / 2); g.lineTo(X(t), H - pad); g.stroke();
+      g.fillText(t, X(t) - 8, H - pad + 14);
+      g.beginPath(); g.moveTo(pad, Y(t)); g.lineTo(W - pad / 2, Y(t)); g.stroke();
+      g.fillText(t, 4, Y(t) + 4);
+    }
+    g.strokeStyle = '#ef4444'; g.setLineDash([5, 4]);
+    g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(mx), Y(mx)); g.stroke();
+    g.setLineDash([]);
+
+    // P10-P90 vertical error bars + P50 points
+    pts.forEach(p => {
+      if (p.length >= 4) {
+        g.strokeStyle = 'rgba(14, 165, 164, 0.25)';
+        g.beginPath(); g.moveTo(X(p[0]), Y(p[2])); g.lineTo(X(p[0]), Y(p[3])); g.stroke();
+      }
+      g.fillStyle = 'rgba(14, 165, 164, 0.72)';
+      g.beginPath(); g.arc(X(p[0]), Y(p[1]), 3, 0, Math.PI * 2); g.fill();
+    });
+  }
+
+  function drawResiduals(bins) {
+    const c = document.getElementById('residualCanvas'), g = c.getContext('2d');
+    const W = c.width, H = c.height, pad = 34;
+    g.clearRect(0, 0, W, H);
+    const mx = Math.max(...bins.map(b => b.count), 1);
+    const bw = (W - pad * 2) / bins.length;
+    g.font = '10px Inter, sans-serif';
+    bins.forEach((b, i) => {
+      const h = (b.count / mx) * (H - pad * 2);
+      const x = pad + i * bw + 2;
+      const y = H - pad - h;
+      g.fillStyle = '#2563eb';
+      g.fillRect(x, y, Math.max(6, bw - 4), h);
+      if (i % 3 === 0) {
+        g.fillStyle = '#64748b';
+        g.fillText(b.bin.split('..')[0], x, H - 10);
+      }
+    });
+    g.fillStyle = '#334155';
+    g.fillText('Actual - Predicted (km), centered near 0', pad, 16);
+  }
+
+  async function loadInsights() {
+    const m = await api('/api/metrics');
+    document.getElementById('labPills').innerHTML = `
+      <span class="pill">5-Fold CV R²: ${m.cv_r2_mean} ± ${m.cv_r2_std}</span>
+      <span class="pill accent">CQR Coverage: ${m.quantile_coverage_pct}%</span>
+      <span class="pill">Demand ML R²: ${m.demand_model.r2}</span>
+    `;
+
+    const maxImportance = Math.max(...m.importances.map(i => i.importance), 0.01);
+    document.getElementById('modelTable').innerHTML = `
+      <table class="data-table">
+        <thead><tr><th>Model</th><th>R²</th><th>MAE (Wh/km)</th><th>Range MAE</th><th>MAPE</th></tr></thead>
+        <tbody>
+          ${m.models.map(item => `
+            <tr class="${item.model === m.best_model ? 'highlight' : ''}">
+              <td>${item.model}${item.model === m.best_model ? ' (best)' : ''}</td>
+              <td>${item.r2}</td>
+              <td>${item.mae_wh_km}</td>
+              <td>${item.range_mae_km} km</td>
+              <td>${item.range_mape_pct}%</td>
+            </tr>
+          `).join('')}
+          <tr><td>Static Rated Baseline</td><td>–</td><td>–</td><td>${m.baseline_static.range_mae_km} km</td><td>${m.baseline_static.range_mape_pct}%</td></tr>
+        </tbody>
+      </table>`;
+
+    document.getElementById('dsMeta').textContent =
+      `Dataset: ${m.dataset.rows} telemetry rows (${m.dataset.train} train / ${m.dataset.test} test) · ${m.dataset.features.length} engineered features · Demand Forecaster MAE: ${m.demand_model.mae_pct}%`;
+
+    document.getElementById('featureWeights').innerHTML = m.importances.slice(0, 10).map(item => `
+      <div class="progress-item">
+        <div class="progress-label"><span>${item.feature}</span><strong>${(item.importance * 100).toFixed(1)}%</strong></div>
+        <div class="progress-bar"><span style="width:${(item.importance / maxImportance) * 100}%"></span></div>
+      </div>
+    `).join('');
+
+    drawScatter(m.scatter);
+    drawResiduals(m.residual_hist || []);
+  }
+
+  document.getElementById('runBatch').addEventListener('click', async () => {
+    const csv = document.getElementById('batchCsv').value;
+    const box = document.getElementById('batchResult');
+    try {
+      const res = await api('/api/batch-predict', { csv });
+      box.innerHTML = `
+        <table class="data-table">
+          <thead><tr><th>#</th><th>Vehicle</th><th>SOC</th><th>Speed</th><th>Temp</th><th>AI Wh/km</th><th>P10 Range</th><th>P50 Range</th><th>P90 Range</th></tr></thead>
+          <tbody>
+            ${res.predictions.map(p => `
+              <tr>
+                <td>${p.row}</td><td><b>${p.vehicle}</b></td><td>${p.soc}%</td><td>${p.speed} km/h</td><td>${p.temp_c}°C</td>
+                <td>${p.wh_km}</td><td>${p.range_p10_km} km</td><td><b>${p.range_p50_km} km</b></td><td>${p.range_p90_km} km</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>`;
+    } catch (e) {
+      box.innerHTML = `<div class="error-box">${e.message}</div>`;
+    }
+  });
+
+  loadInsights().catch(err => {
+    document.getElementById('modelTable').innerHTML = '<div class="error-box">Insights could not be loaded.</div>';
+    console.error(err);
+  });
+</script>
+{% endblock %}

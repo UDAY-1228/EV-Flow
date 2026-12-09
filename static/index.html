@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EV Range Estimation & Charging Pre-booking</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div></div>
+</header>
+
+<main>
+  <!-- LEFT: INPUT PANEL -->
+  <aside class="card">
+    <h2>1 · Vehicle &amp; Conditions</h2>
+    <label>Vehicle <select id="vehicle"></select></label>
+    <label>Current charge (SOC): <b id="socV">35</b>% <input type="range" id="soc" min="5" max="100" value="35"></label>
+    <label>Battery health (SOH): <b id="sohV">95</b>% <input type="range" id="soh" min="75" max="100" value="95"></label>
+    <label>Avg. speed: <b id="speedV">50</b> km/h <input type="range" id="speed" min="20" max="110" value="50"></label>
+    <label>Traffic: <b id="trafficV">40</b>% <input type="range" id="traffic" min="0" max="100" value="40"></label>
+    <label>Temperature: <b id="tempV">33</b> °C <input type="range" id="temp" min="5" max="45" value="33"></label>
+    <label>Load (passengers+luggage): <b id="loadV">120</b> kg <input type="range" id="load" min="0" max="450" value="120"></label>
+    <div class="row2">
+      <label>Road <select id="road"><option value="city">City</option><option value="highway">Highway</option><option value="hilly">Hilly</option></select></label>
+      <label>Driving style <select id="style"><option value="eco">Eco</option><option value="normal" selected>Normal</option><option value="aggressive">Aggressive</option></select></label>
+    </div>
+    <div class="row2 chk">
+      <label><input type="checkbox" id="ac" checked> AC / heater ON</label>
+      <label><input type="checkbox" id="rain"> Raining</label>
+    </div>
+    <label>Trip distance (optional) <input type="number" id="trip_km" placeholder="e.g. 120 km" min="0"></label>
+    <label>Charge up to: <b id="target_socV">80</b>% <input type="range" id="target_soc" min="50" max="100" step="5" value="80"></label>
+
+    <h2 style="margin-top:18px">2 · Location</h2>
+    <label>Start from <select id="preset"></select></label>
+    <div class="row2">
+      <button class="ghost" id="btnGps">My GPS</button>
+      <button class="ghost" id="btnWeather">Live weather</button>
+    </div>
+    <small id="locInfo" class="muted"></small>
+  </aside>
+
+  <!-- RIGHT: TABS -->
+  <section>
+    <nav class="tabs">
+      <button class="tab active" data-tab="range">Range Estimate</button>
+      <button class="tab" data-tab="map">Charging Stations</button>
+      <button class="tab" data-tab="book">Pre-book Slot</button>
+      <button class="tab" data-tab="mine">My Bookings</button>
+      <button class="tab" data-tab="model">Model Insights</button>
+    </nav>
+
+    <!-- RANGE -->
+    <div class="panel active" id="tab-range">
+      <div class="grid2">
+        <div class="card center">
+          <h3>AI-predicted range</h3>
+          <svg viewBox="0 0 200 200" class="gauge">
+            <circle cx="100" cy="100" r="80" class="g-bg"/>
+            <circle cx="100" cy="100" r="80" class="g-fg" id="gArc" transform="rotate(-90 100 100)"/>
+            <text x="100" y="98" text-anchor="middle" class="g-num" id="gNum">--</text>
+            <text x="100" y="124" text-anchor="middle" class="g-unit">km</text>
+          </svg>
+          <p class="muted">Safe range (10% reserve): <b id="safeKm">--</b> km</p>
+          <p class="muted">Energy use: <b id="whkm">--</b> Wh/km</p>
+        </div>
+        <div class="card">
+          <h3>AI vs. traditional estimate</h3>
+          <div class="cmp"><span>Static (rated) estimate</span><div class="bar"><i id="barStatic" class="gray"></i></div><b id="valStatic">--</b></div>
+          <div class="cmp"><span>Our AI estimate</span><div class="bar"><i id="barAI" class="green"></i></div><b id="valAI">--</b></div>
+          <p class="muted small" id="cmpNote"></p>
+          <div id="tripBox"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Why? — km lost to each factor (explainable AI)</h3>
+        <div id="impacts"></div>
+      </div>
+    </div>
+
+    <!-- MAP -->
+    <div class="panel" id="tab-map">
+      <div class="card"><div id="map"><p class="muted pad">Map needs internet (OpenStreetMap). The station list below works offline.</p></div>
+      <small class="muted">Tip: click anywhere on the map to move your vehicle there.</small></div>
+      <div id="stationList"></div>
+    </div>
+
+    <!-- BOOK -->
+    <div class="panel" id="tab-book">
+      <div class="card" id="bookEmpty"><p class="muted">Go to <b>Charging Stations</b> and press <b>Pre-book</b> on a station.</p></div>
+      <div id="bookArea" style="display:none">
+        <div class="card"><h3 id="bkTitle"></h3><p class="muted" id="bkSub"></p>
+          <h4>Choose a time slot</h4><div id="slotGrid" class="slots"></div></div>
+        <div class="card">
+          <div class="row2">
+            <label>Driver name <input id="bkName" placeholder="Your name"></label>
+            <label>Vehicle number (optional) <input id="bkPlate" placeholder="TS09 AB 1234"></label>
+          </div>
+          <div id="bkSummary" class="summary">Select a slot to see the charging estimate.</div>
+          <button class="primary" id="btnConfirm" disabled>Confirm pre-booking</button>
+          <div id="bkResult"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MY BOOKINGS -->
+    <div class="panel" id="tab-mine"><div class="card"><div id="bookingTable"></div></div></div>
+
+    <!-- MODEL -->
+    <div class="panel" id="tab-model">
+      <div class="grid2">
+        <div class="card"><h3>Model comparison (test set)</h3><div id="modelTable"></div><p class="muted small" id="dsInfo"></p></div>
+        <div class="card"><h3>Feature importance</h3><div id="featImp"></div></div>
+      </div>
+      <div class="card"><h3>Actual vs. predicted range (250 unseen test samples)</h3><canvas id="scatter" width="760" height="320"></canvas></div>
+      <div class="card note">
+        <b>About the data:</b> training data is a 6,000-row simulated dataset generated from an EV energy-consumption model
+        (speed, traffic, temperature, rain, road, driving style, load, AC, battery health) using approximate real vehicle specs.
+        Charging stations are sample locations in Hyderabad and slot availability is simulated.
+        Weather can be fetched live from Open-Meteo.
+      </div>
+    </div>
+  </section>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
